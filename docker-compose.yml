@@ -5,15 +5,22 @@ services:
   frontend:
     image: shivamthaker369/docker-volume-frontend:latest
     ports:
-      - "80:80"
+      - "8080:80"
     restart: always
     pull_policy: always
     depends_on:
       - backend
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+        reservations:
+          cpus: "0.25"
+          memory: 128M
 
   backend:
     image: shivamthaker369/docker-volume-backend:latest
-    # NO PORTS EXPOSED. Protected inside the Docker network.
     restart: always
     pull_policy: always
     env_file:
@@ -22,16 +29,22 @@ services:
       - DB_HOST=${DB_HOST}
       - S3_ENDPOINT=${S3_ENDPOINT}
       - VAULT_ADDR=${VAULT_ADDR}
-      - VAULT_TOKEN={VAULT_TOKEN}
+      - VAULT_TOKEN=${VAULT_TOKEN}
     depends_on:
       db:
         condition: service_healthy
       vault-init:
         condition: service_completed_successfully
-
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+        reservations:
+          cpus: "0.50"
+          memory: 256M
   db:
     image: postgres:15-alpine
-    # NO PORTS EXPOSED. Protected inside the Docker network.
     restart: always
     pull_policy: always
     env_file:
@@ -43,10 +56,18 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+        reservations:
+          cpus: "0.50"
+          memory: 512M
 
   minio:
     image: minio/minio
-    # NO PORTS EXPOSED. Nginx will route public traffic here securely.
+
     restart: always
     pull_policy: always
     environment:
@@ -55,6 +76,15 @@ services:
     command: server /data
     volumes:
       - minio_data:/data
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+
   vault:
     image: hashicorp/vault:1.17
     container_name: vault
@@ -68,6 +98,14 @@ services:
     command: vault server -dev
     volumes:
       - vault_data:/vault/file
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
 
   vault-init:
     image: hashicorp/vault:1.17
@@ -79,7 +117,16 @@ services:
     environment:
       - VAULT_ADDR=${VAULT_ADDR}
       - VAULT_TOKEN=${VAULT_TOKEN}
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 2128M
+        reservations:
+          cpus: "0.10"
+          memory: 64M
 
 volumes:
   pgdata:
   minio_data:
+  vault_data:
