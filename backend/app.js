@@ -14,4 +14,13 @@ app.use("/api/files", filesRoutes);
 
 app.use("/api/reset", resetRoutes);
 
+app.get("/health", (req, res) => {
+  res.status(200).json({
+    status: "UP",
+    service: "backend",
+    uptime: process.uptime(),
+    timestamp: new Date().toISOString(),
+  });
+});
+
 export default app;
