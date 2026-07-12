@@ -1,8 +1,7 @@
-import { AlertCircle, CheckCircle2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { DatabaseSection } from "./components/Database";
-import { UploadSection } from "./components/Upload";
 import { FeedbackSection } from "./components/Feedback";
+import { UploadSection } from "./components/Upload";
 
 function App() {
   const [fileRecords, setFileRecords] = useState([]);
