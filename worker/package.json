@@ -1,0 +1,16 @@
+{
+  "name": "docker-demo-worker",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "nodemon -L --watch src --watch src/worker.js --ext js,json,mjs src/worker.js",
+    "start": "node src/worker.js"
+  },
+  "dependencies": {
+    "node-vault": "^0.12.0",
+    "pg": "^8.11.3"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.1"
+  }
+}

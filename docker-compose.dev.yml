@@ -143,7 +143,26 @@ services:
           cpus: "0.10"
           memory: 64M
 
+  worker:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile.dev
+
+    container_name: worker-dev
+
+    env_file:
+      - .env
+
+    depends_on:
+      db:
+        condition: service_healthy
+
+    volumes:
+      - ./worker:/app
+      - /app/node_modules
+
 volumes:
   pgdata:
   minio_data:
   vault_data:
+  upload_temp:
