@@ -7,7 +7,7 @@ export async function createFileRecord(db, filename, type) {
     INSERT INTO uploaded_files
     (
       filename,
-      type
+      storage_provider 
     )
     VALUES
     ($1,$2)

@@ -43,12 +43,12 @@ export function DatabaseList({ record, setFeedback }) {
           {/* Type Badge */}
           <span
             className={`text-[10px] uppercase px-1.5 py-0.5 rounded-full font-bold border ${
-              record.type === "s3"
+              record.storage_provider === "s3"
                 ? "bg-blue-50 text-blue-600 border-blue-200"
                 : "bg-emerald-50 text-emerald-600 border-emerald-200"
             }`}
           >
-            {record.type}
+            {record.storage_provider}
           </span>
         </div>
 

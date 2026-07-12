@@ -27,7 +27,7 @@ export default async function createDatabase(secrets) {
     CREATE TABLE IF NOT EXISTS uploaded_files (
       id SERIAL PRIMARY KEY,
       filename TEXT NOT NULL,
-      type TEXT NOT NULL,
+      storage_provider  TEXT NOT NULL,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
   `);
