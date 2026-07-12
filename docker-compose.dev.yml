@@ -5,6 +5,7 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile.dev
+    container_name: frontend-dev
     ports:
       - "5173:5173"
     volumes:
@@ -27,6 +28,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile.dev
+    container_name: backend-dev
     ports:
       - "3000:3000"
     volumes:
@@ -58,6 +60,7 @@ services:
     image: postgres:15-alpine
     env_file:
       - .env
+    container_name: postgres-dev
     ports:
       - "5432:5432" # Open for pgAdmin debugging
     volumes:
@@ -78,6 +81,7 @@ services:
 
   minio:
     image: minio/minio
+    container_name: minio-dev
     ports:
       - "9000:9000" # Open for API debugging
       - "9001:9001" # Open for Browser UI
@@ -98,7 +102,7 @@ services:
 
   vault:
     image: hashicorp/vault:1.17
-    container_name: vault
+    container_name: vault-dev
     ports:
       - "8200:8200"
     environment:
