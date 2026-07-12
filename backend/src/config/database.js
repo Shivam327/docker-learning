@@ -27,10 +27,25 @@ export default async function createDatabase(secrets) {
     CREATE TABLE IF NOT EXISTS uploaded_files (
       id SERIAL PRIMARY KEY,
       filename TEXT NOT NULL,
+      status TEXT NOT NULL,
       storage_provider  TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      completed_at TIMESTAMP 
     )
   `);
+
+  await dbClient.query(`
+    CREATE TABLE IF NOT EXISTS upload_jobs (
+    id UUID PRIMARY KEY,
+    file_id INTEGER,
+    type TEXT,
+    status TEXT,
+    attempts INTEGER DEFAULT 0,
+    error TEXT,
+    created_at TIMESTAMP,
+    started_at TIMESTAMP,
+    completed_at TIMESTAMP)
+    `);
 
   return dbClient;
 }
