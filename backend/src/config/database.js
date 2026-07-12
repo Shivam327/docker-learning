@@ -23,6 +23,7 @@ export default async function createDatabase(secrets) {
     throw err;
   }
 
+  console.log(`\nCreating uploaded_files Table`);
   await dbClient.query(`
     CREATE TABLE IF NOT EXISTS uploaded_files (
       id SERIAL PRIMARY KEY,
@@ -34,17 +35,19 @@ export default async function createDatabase(secrets) {
     )
   `);
 
+  console.log(`\nCreating upload_jobs Table`);
   await dbClient.query(`
     CREATE TABLE IF NOT EXISTS upload_jobs (
-    id UUID PRIMARY KEY,
-    file_id INTEGER,
-    type TEXT,
-    status TEXT,
+    id SERIAL PRIMARY KEY,
+    job_type VARCHAR(50) NOT NULL,
+    payload JSONB NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'QUEUED',
     attempts INTEGER DEFAULT 0,
     error TEXT,
-    created_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     started_at TIMESTAMP,
-    completed_at TIMESTAMP)
+    completed_at TIMESTAMP
+);
     `);
 
   return dbClient;
