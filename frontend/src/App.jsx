@@ -2,12 +2,11 @@ import { AlertCircle, CheckCircle2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { DatabaseSection } from "./components/Database";
 import { UploadSection } from "./components/Upload";
+import { FeedbackSection } from "./components/Feedback";
 
 function App() {
   const [fileRecords, setFileRecords] = useState([]);
-
   const [isLoadingFiles, setIsLoadingFiles] = useState(true);
-
   const [feedback, setFeedback] = useState({ type: "", message: "" });
 
   const fetchFileRecords = async () => {
@@ -38,29 +37,12 @@ function App() {
           Learning Docker volumes with a practical file upload/download.
         </p>
       </header>
-
       {/* Global Feedback Toast */}
-      {feedback.message && (
-        <div
-          className={`mb-6 p-4 rounded-lg flex items-center gap-3 ${
-            feedback.type === "error"
-              ? "bg-red-50 text-red-700 border border-red-200"
-              : "bg-green-50 text-green-700 border border-green-200"
-          }`}
-        >
-          {feedback.type === "error" ? (
-            <AlertCircle className="w-5 h-5" />
-          ) : (
-            <CheckCircle2 className="w-5 h-5" />
-          )}
-          <span className="font-medium">{feedback.message}</span>
-        </div>
-      )}
+      <FeedbackSection feedback={feedback} />
 
       {/* Changed to flex-col for a vertical layout */}
       <div className="flex flex-col gap-8">
         {/* Upload Card */}
-
         <UploadSection
           setFeedback={setFeedback}
           fetchFileRecords={fetchFileRecords}
