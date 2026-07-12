@@ -114,6 +114,8 @@ services:
     volumes:
       - ./vault/init-vault.sh:/init-vault.sh
     entrypoint: ["/bin/sh", "/init-vault.sh"]
+    env_file:
+      - .env
     environment:
       - VAULT_ADDR=${VAULT_ADDR}
       - VAULT_TOKEN=${VAULT_TOKEN}
