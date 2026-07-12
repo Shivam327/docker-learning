@@ -14,6 +14,14 @@ services:
       - backend
     environment:
       - CHOKIDAR_USEPOLLING=true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+        reservations:
+          cpus: "0.25"
+          memory: 128M
 
   backend:
     build:
@@ -37,6 +45,14 @@ services:
         condition: service_healthy
       vault-init:
         condition: service_completed_successfully
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+        reservations:
+          cpus: "0.50"
+          memory: 256M
 
   db:
     image: postgres:15-alpine
@@ -51,6 +67,14 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+        reservations:
+          cpus: "0.50"
+          memory: 512M
 
   minio:
     image: minio/minio
@@ -63,6 +87,14 @@ services:
     command: server /data --console-address ":9001"
     volumes:
       - minio_data:/data
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
 
   vault:
     image: hashicorp/vault:1.17
@@ -77,6 +109,14 @@ services:
     command: vault server -dev
     volumes:
       - vault_data:/vault/file
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
 
   vault-init:
     image: hashicorp/vault:1.17
@@ -88,6 +128,14 @@ services:
     environment:
       - VAULT_ADDR=${VAULT_ADDR}
       - VAULT_TOKEN=${VAULT_TOKEN}
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 2128M
+        reservations:
+          cpus: "0.10"
+          memory: 64M
 
 volumes:
   pgdata:
