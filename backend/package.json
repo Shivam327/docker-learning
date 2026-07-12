@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "nodemon server.js",
+    "dev": "nodemon -L --watch src --watch server.js --ext js,json,mjs server.js",
     "start": "node server.js"
   },
   "dependencies": {
