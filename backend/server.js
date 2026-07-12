@@ -1,10 +1,10 @@
-import app from "./app.js";
+import app from "./src/app.js";
 
-import loadSecrets from "./config/vault.js";
+import loadSecrets from "./src/config/vault.js";
 
-import createDatabase from "./config/database.js";
+import createDatabase from "./src/config/database.js";
 
-import createS3 from "./config/s3.js";
+import createS3 from "./src/config/s3.js";
 const PORT = process.env.PORT || 3000;
 
 async function startServer() {
