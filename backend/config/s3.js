@@ -12,7 +12,6 @@ export default function createS3(secrets) {
 
     credentials: {
       accessKeyId: secrets.S3_ACCESS_KEY,
-
       secretAccessKey: secrets.S3_SECRET_KEY,
     },
 

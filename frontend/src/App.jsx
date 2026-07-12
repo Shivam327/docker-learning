@@ -71,7 +71,7 @@ function App() {
 
     try {
       const res = await fetch(
-        `/api/download/${filename}?storageType=${storageType}`,
+        `/api/files/download/${filename}?storageType=${storageType}`,
       );
 
       if (res.ok) {
