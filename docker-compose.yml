@@ -180,10 +180,44 @@ services:
           cpus: "0.10"
           memory: 64M
 
+  # Monitor real-time system performance
+  netdata:
+    image: netdata/netdata:latest
+    container_name: p9ekyc-netdata
+    hostname: p9ekyc-server
+    restart: unless-stopped
+    expose:
+      - "19999" # NOT published to host — access via SSH tunnel only, see below
+    cap_add:
+      - SYS_PTRACE
+      - SYS_ADMIN # needed for full container/cgroup monitoring, was missing
+    security_opt:
+      - apparmor:unconfined
+    environment:
+      TZ: Asia/Kolkata
+    volumes:
+      - netdata-config:/etc/netdata
+      - netdata-lib:/var/lib/netdata
+      - netdata-cache:/var/cache/netdata
+      - /etc/passwd:/host/etc/passwd:ro
+      - /etc/group:/host/etc/group:ro
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /etc/os-release:/host/etc/os-release:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro # THIS is what makes it see your containers
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
 volumes:
   pgdata:
   minio_data:
   vault_data:
+  netdata-config:
+  netdata-lib:
+  netdata-cache:
 
 networks:
   backend-network:

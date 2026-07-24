@@ -1,5 +1,5 @@
 import { Database, Trash2 } from "lucide-react";
-import { useState, useEffect } from "react";
+import { useEffect, useState } from "react";
 import { DatabaseList } from "./databaseList";
 
 export function DatabaseSection({
