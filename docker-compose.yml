@@ -186,8 +186,8 @@ services:
     container_name: p9ekyc-netdata
     hostname: p9ekyc-server
     restart: unless-stopped
-    expose:
-      - "19999" # NOT published to host — access via SSH tunnel only, see below
+    ports:
+      - "19999:19999" # NOT published to host — access via SSH tunnel only, see below
     cap_add:
       - SYS_PTRACE
       - SYS_ADMIN # needed for full container/cgroup monitoring, was missing
