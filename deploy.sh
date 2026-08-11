@@ -1612,7 +1612,44 @@ mirror_image() {
         read -rp "Internal registry URL (e.g. 10.204.30.X:5000): " target
         [[ -z "$target" ]] && { error "Registry URL required."; return 1; }
     fi
-    read -rp "Image to mirror from Hub (e.g. postgres:15.8-alpine): " src
+
+    # Offer the images THIS compose references so you pick instead of typing.
+    # The Hub source is the ref minus any internal-registry prefix (we mirror
+    # FROM Hub, not from the registry).
+    require_project
+    local refs=() svc ref hubref seen=","
+    while IFS= read -r svc; do
+        [[ -z "$svc" ]] && continue
+        ref=$(get_service_image "$svc"); [[ -z "$ref" ]] && continue
+        hubref="$ref"
+        [[ -n "${REGISTRY_URL:-}" && "$hubref" == "$REGISTRY_URL/"* ]] && hubref="${hubref#"$REGISTRY_URL"/}"
+        case "$seen" in *",$hubref,"*) continue;; esac
+        seen="${seen}${hubref},"
+        refs+=("$hubref")
+    done < <(get_services)
+
+    local src=""
+    if [[ ${#refs[@]} -gt 0 ]]; then
+        echo "Images referenced by this compose (pick one to mirror from Hub):"
+        local i=1 r; for r in "${refs[@]}"; do echo "  $i. $r"; i=$((i + 1)); done
+        echo "  c. type a custom image"
+        local sel; read -rp "Select [number / c]: " sel
+        if [[ "$sel" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= ${#refs[@]} )); then
+            src="${refs[$((sel - 1))]}"
+        elif [[ "$sel" =~ ^[Cc]$ ]]; then
+            read -rp "Image to mirror from Hub (e.g. postgres:15.8-alpine): " src
+        else
+            error "Invalid selection."; return 1
+        fi
+    else
+        read -rp "Image to mirror from Hub (e.g. postgres:15.8-alpine): " src
+    fi
+    src=$(echo "$src" | xargs)
+    [[ -z "$src" ]] && { error "No image given."; return 1; }
+
+    # Confirm/adjust the exact Hub ref before pulling — lets you fix the owner
+    # (e.g. 'minio' -> 'minio/minio') or tag when the compose ref was prefixed.
+    read -rp "Confirm Hub image to pull [$src]: " edit; src=$(echo "${edit:-$src}" | xargs)
     [[ -z "$src" ]] && { error "No image given."; return 1; }
 
     registry_login hub      || warn "Hub login failed — continuing (public images may still pull anonymously)."
@@ -1623,7 +1660,8 @@ mirror_image() {
     local dest="${target}/${src##*/}"
     docker tag "$src" "$dest"
     info "Pushing $dest ..."
-    docker push "$dest" && success "Mirrored $src -> $dest" || { error "Push failed."; return 1; }
+    docker push "$dest" && { success "Mirrored $src -> $dest"; audit "MIRROR" "src=$src dest=$dest"; } \
+        || { error "Push failed."; return 1; }
 }
 
 registry_status() {
@@ -2358,6 +2396,86 @@ minio_du()       { minio_mc du m; }
 minio_admin()    { minio_mc admin info m; }
 minio_mkbucket() { local b; read -rp "New bucket name: " b; [[ -z "$b" ]] && { info "Cancelled."; return; }; minio_mc mb "m/$b" && audit "MINIO-MKBUCKET" "bucket=$b"; }
 
+# List buckets and let the user pick one; prints the bucket name (menu -> stderr).
+_minio_pick_bucket() {
+    local buckets=() b
+    while IFS= read -r b; do [[ -n "$b" ]] && buckets+=("$b"); done \
+        < <(minio_mc ls m 2>/dev/null | awk '{print $NF}' | sed 's#/*$##' | grep -v '^$')
+    [[ ${#buckets[@]} -eq 0 ]] && { error "No buckets found (or MinIO unreachable)." >&2; return 1; }
+    echo "Select a bucket:" >&2
+    local i=1; for b in "${buckets[@]}"; do echo "  $i. $b" >&2; i=$((i + 1)); done
+    local n; read -rp "Enter number: " n >&2
+    [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#buckets[@]} )) || { error "Invalid selection." >&2; return 1; }
+    echo "${buckets[$((n - 1))]}"
+}
+
+# Browse: list every object in a chosen bucket (recursive).
+minio_ls() {
+    local b; b=$(_minio_pick_bucket) || return 1
+    info "Objects in '$b' (recursive):"
+    minio_mc ls --recursive "m/$b"
+}
+
+# Inspect one object: size, last-modified, metadata, encryption.
+minio_stat() {
+    local b; b=$(_minio_pick_bucket) || return 1
+    local key; read -rp "Object key (path within $b): " key; key=$(echo "$key" | xargs)
+    [[ -z "$key" ]] && { info "Cancelled."; return; }
+    minio_mc stat "m/$b/$key"
+}
+
+# Mirror ONE bucket into .deploy-data/backups/ — the per-bucket counterpart to
+# the full MinIO backup. Lands where Remote Transfer + restore already look.
+# Needs a host volume mount, so it runs its own `docker run` (not minio_mc).
+minio_mirror_bucket() {
+    require_project
+    local svc; svc=$(find_minio_service)
+    [[ -z "$svc" ]] && { error "No MinIO service in this compose ($ENVIRONMENT)."; return 1; }
+    local b; b=$(_minio_pick_bucket) || return 1
+    local name user pass net ts out
+    name=$(get_container_name "$svc")
+    user=$(docker exec "$name" printenv MINIO_ROOT_USER 2>/dev/null)
+    pass=$(docker exec "$name" printenv MINIO_ROOT_PASSWORD 2>/dev/null)
+    net=$(docker inspect "$name" -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' 2>/dev/null | head -n1)
+    ts=$(date +%Y%m%d_%H%M%S); out="$BACKUP_DIR/minio_${ENVIRONMENT}_${b}_${ts}"
+    mkdir -p "$out"
+    info "Mirroring bucket '$b' -> $out"
+    if docker run --rm --network "$net" -v "$out:/backup" \
+        -e MC_HOST_m="http://${user}:${pass}@${svc}:9000" \
+        minio/mc mirror --overwrite "m/$b" /backup; then
+        if [[ -n "$(ls -A "$out" 2>/dev/null)" ]]; then
+            success "Mirrored: $(basename "$out") ($(du -sh "$out" 2>/dev/null | cut -f1))"
+            audit "MINIO-MIRROR" "bucket=$b -> $(basename "$out")"
+        else
+            warn "Nothing mirrored (empty bucket?) — removing empty folder."; rmdir "$out" 2>/dev/null
+        fi
+    else
+        error "Mirror failed."; rm -rf "$out"
+    fi
+}
+
+# Danger zone: delete all objects in a bucket (bucket itself kept). Irreversible.
+minio_empty_bucket() {
+    local b; b=$(_minio_pick_bucket) || return 1
+    warn "This DELETES ALL objects in bucket '$b' — irreversible."
+    confirm "Empty bucket '$b'?" || { info "Aborted."; return; }
+    confirm "Really delete every object in '$b'? This cannot be undone." || { info "Aborted."; return; }
+    minio_mc rm --recursive --force "m/$b" \
+        && { success "Emptied '$b'."; audit "MINIO-EMPTY" "bucket=$b"; } \
+        || error "Failed to empty '$b'."
+}
+
+# Danger zone: remove a bucket AND its contents. Irreversible.
+minio_remove_bucket() {
+    local b; b=$(_minio_pick_bucket) || return 1
+    warn "This REMOVES bucket '$b' and ALL its contents — irreversible."
+    confirm "Remove bucket '$b'?" || { info "Aborted."; return; }
+    confirm "Really remove '$b' entirely? This cannot be undone." || { info "Aborted."; return; }
+    minio_mc rb --force "m/$b" \
+        && { success "Removed bucket '$b'."; audit "MINIO-RB" "bucket=$b"; } \
+        || error "Failed to remove '$b'."
+}
+
 # --- nginx helpers (auto-detected by presence of the nginx binary) ---
 find_nginx_service() {
     local s n
@@ -2384,6 +2502,109 @@ nginx_reload() {
     fi
 }
 
+# --- HashiCorp Vault helpers (auto-detected via VAULT_ADDR; CLI runs in-container) ---
+# The container already has VAULT_ADDR set, so `docker exec … vault …` targets the
+# right server. If Vault uses self-signed TLS you may need VAULT_SKIP_VERIFY=1 in
+# the container env. Tokens are prompted when not in the container, never stored.
+_vault_name() {
+    require_project
+    local svc; svc=$(find_vault_service)
+    [[ -z "$svc" ]] && { error "No Vault service in this compose ($ENVIRONMENT)."; return 1; }
+    get_container_name "$svc"
+}
+
+# Resolve a usable VAULT_TOKEN: prefer the container's env, else prompt (never
+# stored). Prints the token; empty + return 1 if none supplied.
+_vault_token() {
+    local name="$1" token
+    token=$(docker exec "$name" printenv VAULT_TOKEN 2>/dev/null)
+    if [[ -z "$token" ]]; then
+        read -rsp "Vault token: " token >&2; echo "" >&2
+    fi
+    [[ -z "$token" ]] && { error "A Vault token is required for this operation." >&2; return 1; }
+    printf '%s' "$token"
+}
+
+# Status — no token needed. (vault status exits 2 when sealed; that's info, not an error.)
+vault_status() {
+    local n; n=$(_vault_name) || return 1
+    docker exec "$n" vault status || true
+}
+
+# Unseal — Vault comes up SEALED after any restart/redeploy. Enter key shares one
+# at a time (fed via stdin so keys don't show in the process list) until unsealed.
+vault_unseal() {
+    local n; n=$(_vault_name) || return 1
+    info "Enter unseal key shares one per prompt (blank = stop). Repeat until 'Sealed: false'."
+    while true; do
+        local key; read -rsp "Unseal key (blank = stop): " key; echo ""
+        [[ -z "$key" ]] && break
+        printf '%s' "$key" | docker exec -i "$n" vault operator unseal - 2>&1 \
+            | grep -iE 'sealed|unseal progress|threshold' || true
+        if docker exec "$n" vault status 2>/dev/null | grep -qiE '^Sealed[[:space:]]+false'; then
+            success "Vault is unsealed."; audit "VAULT-UNSEAL" "container=$n"; break
+        fi
+    done
+}
+
+# Seal — emergency lockdown; blocks all secret access until unsealed again.
+vault_seal() {
+    local n; n=$(_vault_name) || return 1
+    warn "Sealing Vault blocks ALL secret access until it's unsealed again."
+    confirm "Seal Vault now?" || { info "Aborted."; return; }
+    local token; token=$(_vault_token "$n") || return 1
+    docker exec -e VAULT_TOKEN="$token" "$n" vault operator seal \
+        && { success "Vault sealed."; audit "VAULT-SEAL" "container=$n"; } \
+        || error "Seal failed."
+}
+
+# List the mounted secrets engines.
+vault_secrets_list() {
+    local n; n=$(_vault_name) || return 1
+    local token; token=$(_vault_token "$n") || return 1
+    docker exec -e VAULT_TOKEN="$token" "$n" vault secrets list
+}
+
+# List keys under a KV path.
+vault_kv_list() {
+    local n; n=$(_vault_name) || return 1
+    local token; token=$(_vault_token "$n") || return 1
+    local path; read -rp "KV path to list (e.g. secret/ or secret/app): " path; path=$(echo "$path" | xargs)
+    [[ -z "$path" ]] && { info "Cancelled."; return; }
+    docker exec -e VAULT_TOKEN="$token" "$n" vault kv list "$path"
+}
+
+# Read a secret. Values are MASKED (keys only) unless you confirm reveal — this
+# runs in the menu / web terminal, so cleartext secrets are opt-in.
+vault_kv_get() {
+    local n; n=$(_vault_name) || return 1
+    local token; token=$(_vault_token "$n") || return 1
+    local path; read -rp "Secret path to read (e.g. secret/app/db): " path; path=$(echo "$path" | xargs)
+    [[ -z "$path" ]] && { info "Cancelled."; return; }
+    if confirm "Reveal secret VALUES in cleartext? (No = keys only)"; then
+        docker exec -e VAULT_TOKEN="$token" "$n" vault kv get "$path"
+    elif command -v jq >/dev/null 2>&1; then
+        docker exec -e VAULT_TOKEN="$token" "$n" vault kv get -format=json "$path" 2>/dev/null \
+            | jq -r '(.data.data // .data) | to_entries[] | "  \(.key) = ****"'
+        info "Values masked (keys only). Re-run and choose reveal to see values."
+    else
+        warn "jq not installed — cannot mask values, so not printing the secret."
+        info "Install jq for a masked view, or re-run and choose reveal."
+    fi
+}
+
+# Audit snapshot: policies + auth methods + the current token's TTL/policies.
+vault_audit() {
+    local n; n=$(_vault_name) || return 1
+    local token; token=$(_vault_token "$n") || return 1
+    echo "== Policies =="
+    docker exec -e VAULT_TOKEN="$token" "$n" vault policy list
+    echo ""; echo "== Auth methods =="
+    docker exec -e VAULT_TOKEN="$token" "$n" vault auth list
+    echo ""; echo "== Current token =="
+    docker exec -e VAULT_TOKEN="$token" "$n" vault token lookup
+}
+
 menu_toolbox() {
     while true; do
         banner
@@ -2408,12 +2629,25 @@ menu_toolbox() {
         echo "12. Blocking Locks              who blocks whom"
         echo " MINIO"
         echo "13. List Buckets"
-        echo "14. Disk Usage"
-        echo "15. Admin Info"
-        echo "16. Make Bucket"
+        echo "14. List Objects in Bucket      recursive"
+        echo "15. Object Stat                 size · modified · metadata"
+        echo "16. Disk Usage"
+        echo "17. Admin Info"
+        echo "18. Make Bucket"
+        echo "19. Mirror Bucket -> Backup     one bucket -> .deploy-data/backups"
+        echo "20. Empty Bucket                delete all objects — irreversible"
+        echo "21. Remove Bucket               delete bucket + contents — irreversible"
         echo " NGINX"
-        echo "17. Test Config                 nginx -t"
-        echo "18. Reload Config               nginx -s reload (tests first)"
+        echo "22. Test Config                 nginx -t"
+        echo "23. Reload Config               nginx -s reload (tests first)"
+        echo " VAULT"
+        echo "24. Status                      sealed? · HA · storage · version"
+        echo "25. Unseal                      enter key share(s) — needed after restart"
+        echo "26. Seal                        emergency lockdown"
+        echo "27. List Secrets Engines        vault secrets list"
+        echo "28. List KV Path                keys under a path"
+        echo "29. Read Secret                 kv get (masked; reveal on confirm)"
+        echo "30. Audit                       policies · auth methods · current token"
         echo " 0. Back to Main Menu"
         echo ""
         read -rp "Select Option : " OPT
@@ -2431,11 +2665,23 @@ menu_toolbox() {
             11) pg_kill_query ;;
             12) pg_locks ;;
             13) minio_buckets ;;
-            14) minio_du ;;
-            15) minio_admin ;;
-            16) minio_mkbucket ;;
-            17) nginx_test ;;
-            18) nginx_reload ;;
+            14) minio_ls ;;
+            15) minio_stat ;;
+            16) minio_du ;;
+            17) minio_admin ;;
+            18) minio_mkbucket ;;
+            19) minio_mirror_bucket ;;
+            20) minio_empty_bucket ;;
+            21) minio_remove_bucket ;;
+            22) nginx_test ;;
+            23) nginx_reload ;;
+            24) vault_status ;;
+            25) vault_unseal ;;
+            26) vault_seal ;;
+            27) vault_secrets_list ;;
+            28) vault_kv_list ;;
+            29) vault_kv_get ;;
+            30) vault_audit ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
