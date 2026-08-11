@@ -1,0 +1,56 @@
+# ============================================================================
+# systemd unit TEMPLATE — always-on browser UI for deploy.sh (via deploy-web.sh)
+#
+# OPTIONAL. Only use this if you want the web terminal to be up continuously
+# after boot. An always-on terminal is a STANDING EXPOSURE of full docker/ssh/
+# secret access — enable it ONLY with basic auth (and ideally TLS) configured.
+#
+# INSTALL
+#   1) Edit the placeholders below: User, WorkingDirectory, and the Environment
+#      lines (set WEB_BIND + WEB_USER/WEB_PASS, and TLS if used).
+#   2) sudo cp deploy-web.service /etc/systemd/system/deploy-web.service
+#   3) sudo systemctl daemon-reload
+#   4) sudo systemctl enable --now deploy-web.service
+#   5) sudo systemctl status deploy-web.service   # check it started
+#      journalctl -u deploy-web.service -f          # follow logs
+#
+# NOTE: credentials in Environment= are readable by root and appear in
+#   `systemctl show`. For stricter setups, put them in a root-only file and use
+#   EnvironmentFile=/etc/deploy-web.env  (chmod 600) instead of the lines below.
+# ============================================================================
+[Unit]
+Description=P9 eKYC Deploy — browser terminal (ttyd wrapper for deploy.sh)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+
+# --- EDIT THESE ------------------------------------------------------------
+# The user must have the docker/ssh access deploy.sh needs. Prefer a dedicated,
+# least-privilege account over root.
+User=CHANGE_ME
+# Absolute path to the folder containing deploy.sh + deploy-web.sh:
+WorkingDirectory=/opt/p9ekyc
+
+# Exposure config (see deploy-web.README.md). Auth is MANDATORY off-loopback —
+# deploy-web.sh refuses to start otherwise.
+Environment=WEB_BIND=0.0.0.0
+Environment=WEB_PORT=7681
+Environment=WEB_USER=admin
+Environment=WEB_PASS=CHANGE_ME_STRONG
+# Optional TLS (set both, or terminate TLS at nginx and keep WEB_BIND=127.0.0.1):
+#Environment=WEB_TLS_CERT=/etc/ssl/deploy/domain.crt
+#Environment=WEB_TLS_KEY=/etc/ssl/deploy/domain.key
+# ---------------------------------------------------------------------------
+
+# Absolute path to the launcher (must match WorkingDirectory above):
+ExecStart=/opt/p9ekyc/deploy-web.sh
+
+Restart=on-failure
+RestartSec=3
+# ttyd is interactive; give it a TTY-capable environment.
+Environment=TERM=xterm-256color
+
+[Install]
+WantedBy=multi-user.target
