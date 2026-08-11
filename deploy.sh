@@ -2605,87 +2605,189 @@ vault_audit() {
     docker exec -e VAULT_TOKEN="$token" "$n" vault token lookup
 }
 
-menu_toolbox() {
+# --- Service Toolbox: per-service submenus (router hides absent services) ---
+
+tb_general() {
     while true; do
         banner
-        echo "SERVICE TOOLBOX ($ENVIRONMENT)"
+        echo "TOOLBOX — GENERAL ($ENVIRONMENT)"
         echo "--------------------------------------------------------"
-        echo "Per-service tools auto-detect their container; if this compose"
-        echo "doesn't have that service, the option says so (safe to try)."
-        echo "--------------------------------------------------------"
-        echo " GENERAL"
-        echo " 1. Shell Into a Container       interactive shell"
-        echo " 2. Run a Command in a Service   one-off exec"
-        echo " 3. Show Container Env (table)   live runtime env, secrets masked"
-        echo " POSTGRES"
-        echo " 4. Reload Config               postgresql.conf + pg_hba (no restart)"
-        echo " 5. psql Shell"
-        echo " 6. List Databases"
-        echo " 7. Active Connections"
-        echo " 8. Database Sizes"
-        echo " 9. Table Sizes                 top tables by total size"
-        echo "10. Long-Running Queries        active queries by duration"
-        echo "11. Kill a Query                terminate a backend pid"
-        echo "12. Blocking Locks              who blocks whom"
-        echo " MINIO"
-        echo "13. List Buckets"
-        echo "14. List Objects in Bucket      recursive"
-        echo "15. Object Stat                 size · modified · metadata"
-        echo "16. Disk Usage"
-        echo "17. Admin Info"
-        echo "18. Make Bucket"
-        echo "19. Mirror Bucket -> Backup     one bucket -> .deploy-data/backups"
-        echo "20. Empty Bucket                delete all objects — irreversible"
-        echo "21. Remove Bucket               delete bucket + contents — irreversible"
-        echo " NGINX"
-        echo "22. Test Config                 nginx -t"
-        echo "23. Reload Config               nginx -s reload (tests first)"
-        echo " VAULT"
-        echo "24. Status                      sealed? · HA · storage · version"
-        echo "25. Unseal                      enter key share(s) — needed after restart"
-        echo "26. Seal                        emergency lockdown"
-        echo "27. List Secrets Engines        vault secrets list"
-        echo "28. List KV Path                keys under a path"
-        echo "29. Read Secret                 kv get (masked; reveal on confirm)"
-        echo "30. Audit                       policies · auth methods · current token"
-        echo " 0. Back to Main Menu"
+        echo "1. Shell Into a Container       interactive shell"
+        echo "2. Run a Command in a Service   one-off exec"
+        echo "3. Show Container Env (table)   live runtime env, secrets masked"
+        echo "0. Back to Toolbox"
         echo ""
         read -rp "Select Option : " OPT
         case $OPT in
             1) shell_into_container ;;
             2) exec_in_service ;;
             3) container_env ;;
-            4) pg_reload ;;
-            5) pg_shell ;;
-            6) pg_list_dbs ;;
-            7) pg_conns ;;
-            8) pg_sizes ;;
-            9) pg_table_sizes ;;
-            10) pg_long_queries ;;
-            11) pg_kill_query ;;
-            12) pg_locks ;;
-            13) minio_buckets ;;
-            14) minio_ls ;;
-            15) minio_stat ;;
-            16) minio_du ;;
-            17) minio_admin ;;
-            18) minio_mkbucket ;;
-            19) minio_mirror_bucket ;;
-            20) minio_empty_bucket ;;
-            21) minio_remove_bucket ;;
-            22) nginx_test ;;
-            23) nginx_reload ;;
-            24) vault_status ;;
-            25) vault_unseal ;;
-            26) vault_seal ;;
-            27) vault_secrets_list ;;
-            28) vault_kv_list ;;
-            29) vault_kv_get ;;
-            30) vault_audit ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
         pause
+    done
+}
+
+tb_postgres() {
+    while true; do
+        banner
+        echo "TOOLBOX — POSTGRES ($ENVIRONMENT)"
+        echo "--------------------------------------------------------"
+        echo "1. Reload Config                postgresql.conf + pg_hba (no restart)"
+        echo "2. psql Shell"
+        echo "3. List Databases"
+        echo "4. Active Connections"
+        echo "5. Database Sizes"
+        echo "6. Table Sizes                  top tables by total size"
+        echo "7. Long-Running Queries         active queries by duration"
+        echo "8. Kill a Query                 terminate a backend pid"
+        echo "9. Blocking Locks               who blocks whom"
+        echo "0. Back to Toolbox"
+        echo ""
+        read -rp "Select Option : " OPT
+        case $OPT in
+            1) pg_reload ;;
+            2) pg_shell ;;
+            3) pg_list_dbs ;;
+            4) pg_conns ;;
+            5) pg_sizes ;;
+            6) pg_table_sizes ;;
+            7) pg_long_queries ;;
+            8) pg_kill_query ;;
+            9) pg_locks ;;
+            0) return ;;
+            *) error "Invalid option" ;;
+        esac
+        pause
+    done
+}
+
+tb_minio() {
+    while true; do
+        banner
+        echo "TOOLBOX — MINIO ($ENVIRONMENT)"
+        echo "--------------------------------------------------------"
+        echo "1. List Buckets"
+        echo "2. List Objects in Bucket       recursive"
+        echo "3. Object Stat                  size · modified · metadata"
+        echo "4. Disk Usage"
+        echo "5. Admin Info"
+        echo "6. Make Bucket"
+        echo "7. Mirror Bucket -> Backup      one bucket -> .deploy-data/backups"
+        echo "8. Empty Bucket                 delete all objects — irreversible"
+        echo "9. Remove Bucket                delete bucket + contents — irreversible"
+        echo "0. Back to Toolbox"
+        echo ""
+        read -rp "Select Option : " OPT
+        case $OPT in
+            1) minio_buckets ;;
+            2) minio_ls ;;
+            3) minio_stat ;;
+            4) minio_du ;;
+            5) minio_admin ;;
+            6) minio_mkbucket ;;
+            7) minio_mirror_bucket ;;
+            8) minio_empty_bucket ;;
+            9) minio_remove_bucket ;;
+            0) return ;;
+            *) error "Invalid option" ;;
+        esac
+        pause
+    done
+}
+
+tb_nginx() {
+    while true; do
+        banner
+        echo "TOOLBOX — NGINX ($ENVIRONMENT)"
+        echo "--------------------------------------------------------"
+        echo "1. Test Config                  nginx -t"
+        echo "2. Reload Config                nginx -s reload (tests first)"
+        echo "0. Back to Toolbox"
+        echo ""
+        read -rp "Select Option : " OPT
+        case $OPT in
+            1) nginx_test ;;
+            2) nginx_reload ;;
+            0) return ;;
+            *) error "Invalid option" ;;
+        esac
+        pause
+    done
+}
+
+tb_vault() {
+    while true; do
+        banner
+        echo "TOOLBOX — VAULT ($ENVIRONMENT)"
+        echo "--------------------------------------------------------"
+        echo "1. Status                       sealed? · HA · storage · version"
+        echo "2. Unseal                       enter key share(s) — needed after restart"
+        echo "3. Seal                         emergency lockdown"
+        echo "4. List Secrets Engines         vault secrets list"
+        echo "5. List KV Path                 keys under a path"
+        echo "6. Read Secret                  kv get (masked; reveal on confirm)"
+        echo "7. Audit                        policies · auth methods · current token"
+        echo "0. Back to Toolbox"
+        echo ""
+        read -rp "Select Option : " OPT
+        case $OPT in
+            1) vault_status ;;
+            2) vault_unseal ;;
+            3) vault_seal ;;
+            4) vault_secrets_list ;;
+            5) vault_kv_list ;;
+            6) vault_kv_get ;;
+            7) vault_audit ;;
+            0) return ;;
+            *) error "Invalid option" ;;
+        esac
+        pause
+    done
+}
+
+# Router: shows General always, plus any service group present in THIS compose.
+# Presence is detected by grepping the RAW compose file (image names + telltale
+# env keys) — instant, no daemon/container probing (so it can't hang).
+menu_toolbox() {
+    require_project
+    while true; do
+        banner
+        echo "SERVICE TOOLBOX ($ENVIRONMENT)"
+        echo "--------------------------------------------------------"
+        echo "Grouped by service; only groups present in this compose are shown."
+        echo "--------------------------------------------------------"
+        local cats=() labels=() cf="$COMPOSE_FILE"
+        cats+=(general); labels+=("General    shell · exec · container env")
+        if grep -qiE 'postgres|POSTGRES_USER' "$cf" 2>/dev/null; then
+            cats+=(postgres); labels+=("Postgres   reload · psql · sizes · queries · locks")
+        fi
+        if grep -qiE 'minio|MINIO_ROOT_USER' "$cf" 2>/dev/null; then
+            cats+=(minio); labels+=("MinIO      buckets · objects · mirror · empty/remove")
+        fi
+        if grep -qiE 'nginx' "$cf" 2>/dev/null; then
+            cats+=(nginx); labels+=("Nginx      test · reload")
+        fi
+        if grep -qiE 'vault|VAULT_ADDR' "$cf" 2>/dev/null; then
+            cats+=(vault); labels+=("Vault      status · unseal/seal · secrets · audit")
+        fi
+        local i; for i in "${!cats[@]}"; do printf "%2d. %s\n" $((i + 1)) "${labels[$i]}"; done
+        echo " 0. Back to Main Menu"
+        echo ""
+        read -rp "Select Option : " OPT
+        [[ "$OPT" == "0" ]] && return
+        if [[ "$OPT" =~ ^[0-9]+$ ]] && (( OPT >= 1 && OPT <= ${#cats[@]} )); then
+            case "${cats[$((OPT - 1))]}" in
+                general)  tb_general ;;
+                postgres) tb_postgres ;;
+                minio)    tb_minio ;;
+                nginx)    tb_nginx ;;
+                vault)    tb_vault ;;
+            esac
+        else
+            error "Invalid option"; pause
+        fi
     done
 }
 
