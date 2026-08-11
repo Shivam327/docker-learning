@@ -166,17 +166,12 @@ require_docker() {
 
 banner() {
     clear
-    echo "========================================================"
-    echo "        Universal Docker Compose Deployment Utility"
-    echo "========================================================"
-    echo "Environment : $ENVIRONMENT   (network: $NETWORK_MODE)"
-    echo "Project Dir : ${PROJECT_DIR:-<not selected>}"
-    echo "Compose     : ${COMPOSE_FILE:-<not selected>}"
-    echo "Env File    : ${ENV_FILE:-<not selected>}"
-    echo "Registry    : $([[ "$NETWORK_MODE" == "private" ]] && echo "Internal (${REGISTRY_URL:-<set in Setup>})" || echo "Docker Hub") (${DOCKER_USERNAME:-<not set — see Setup>})"
-    echo "Context     : Mode: $NETWORK_MODE · Pull: $([[ "$NETWORK_MODE" == "private" ]] && echo "${REGISTRY_URL:-registry?}" || echo "Docker Hub") · Builds: $([[ "$NETWORK_MODE" == "open" ]] && echo enabled || echo disabled)"
-    echo "========================================================"
-    echo ""
+    local reg builds
+    if [[ "$NETWORK_MODE" == "private" ]]; then reg="reg ${REGISTRY_URL:-<unset>}"; else reg="Docker Hub"; fi
+    [[ "$NETWORK_MODE" == "open" ]] && builds="on" || builds="off"
+    printf '=== P9 eKYC Deploy ===  %s · %s · %s · builds:%s\n' \
+        "$ENVIRONMENT" "$NETWORK_MODE" "$reg" "$builds"
+    printf 'compose: %s | env: %s\n\n' "${COMPOSE_FILE:-<none>}" "${ENV_FILE:-<none>}"
 }
 
 
@@ -440,6 +435,35 @@ set_context() {
     info "Saved — this network mode + label will be remembered next launch."
 }
 
+# Runs once, on the very first launch (no saved config yet). Walks the one
+# ordering that matters — network mode/label, then registry (private only), then
+# a readiness check — so a newcomer lands on a working setup instead of a bare
+# menu. set_context persists config, so this never runs again after it completes.
+first_run_wizard() {
+    banner
+    echo "Welcome — first-time setup (runs once)."
+    echo "--------------------------------------------------------"
+    echo "The key setting is NETWORK MODE — it controls the registry, whether"
+    echo "builds run, and which compose file is used:"
+    echo "  open    = dev machine: Docker Hub, builds allowed"
+    echo "  private = UAT/prod inside the network: internal registry, no builds"
+    echo "--------------------------------------------------------"
+    echo ""
+    set_context   # network mode + env label + compose discovery + persist
+    if [[ "$NETWORK_MODE" == "private" && -z "${REGISTRY_URL:-}" ]]; then
+        echo ""
+        echo "Private mode pulls from your internal registry — let's set it up."
+        confirm "Configure registry credentials now?" && configure_registry_credentials
+    fi
+    echo ""
+    info "Running a readiness check..."
+    echo ""
+    doctor
+    echo ""
+    info "Setup done. You can re-run this anytime via Setup > Readiness Check / Switch Network Mode."
+    pause
+}
+
 
 # --- Setup & Diagnostics ---
 check_prerequisites() {
@@ -495,6 +519,87 @@ compose_validate() {
     else
         error "Compose file failed to resolve — actual error:"; cat /tmp/compose_err.log
     fi
+}
+
+# One-screen readiness check — "am I ready to deploy?" Aggregates the individual
+# diagnostics (daemon, compose resolves, .env covers required vars, services
+# found, and in private mode: registry reachable + images resolve to it) into a
+# single green/red list, so a newcomer doesn't have to hunt through Setup.
+doctor() {
+    require_project
+    local OK="${C_GREEN}OK  ${C_RESET}" WARN="${C_YELLOW}WARN${C_RESET}" FAIL="${C_RED}FAIL${C_RESET}"
+    local issues=0
+    echo "READINESS CHECK  ($ENVIRONMENT / $NETWORK_MODE)"
+    echo "--------------------------------------------------------"
+
+    # 1) Docker daemon
+    if docker info >/dev/null 2>&1; then
+        printf "  [%b] %s\n" "$OK" "Docker daemon reachable"
+    else
+        printf "  [%b] %s\n" "$FAIL" "Docker daemon NOT reachable — start Docker Desktop / the service"; issues=$((issues+1))
+    fi
+
+    # 2) Compose selected + resolves
+    if [[ -n "$COMPOSE_FILE" && -f "$COMPOSE_FILE" ]]; then
+        if dc --env-file "$ENV_FILE" config >/dev/null 2>&1; then
+            printf "  [%b] %s\n" "$OK" "Compose resolves: $COMPOSE_FILE"
+        else
+            printf "  [%b] %s\n" "$FAIL" "Compose FAILS to resolve — Setup > Validate Compose Config"; issues=$((issues+1))
+        fi
+    else
+        printf "  [%b] %s\n" "$FAIL" "No compose file selected — Setup > (Re)select Compose Project"; issues=$((issues+1))
+    fi
+
+    # 3) .env present + required (no-default) vars covered
+    if [[ -f "$ENV_FILE" ]]; then
+        local required missing=() n
+        required=$(grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "$COMPOSE_FILE" 2>/dev/null | sed -E 's/^\$\{|\}$//g' | sort -u)
+        while IFS= read -r n; do [[ -z "$n" ]] && continue; [[ -n "${!n:-}" ]] && continue; grep -qE "^[[:space:]]*$n=" "$ENV_FILE" || missing+=("$n"); done <<< "$required"
+        if [[ ${#missing[@]} -eq 0 ]]; then
+            printf "  [%b] %s\n" "$OK" "$ENV_FILE covers required vars"
+        else
+            printf "  [%b] %s\n" "$WARN" ".env missing ${#missing[@]} required var(s): ${missing[*]} — Environment menu"; issues=$((issues+1))
+        fi
+    else
+        printf "  [%b] %s\n" "$FAIL" "$ENV_FILE missing — Environment menu"; issues=$((issues+1))
+    fi
+
+    # 4) services discovered
+    local svc_count; svc_count=$(get_services 2>/dev/null | grep -c .)
+    if [[ "$svc_count" -gt 0 ]]; then
+        printf "  [%b] %s\n" "$OK" "$svc_count service(s) discovered"
+    else
+        printf "  [%b] %s\n" "$FAIL" "No services found in compose"; issues=$((issues+1))
+    fi
+
+    # 5) private-mode: registry reachable + pull sources correct
+    if [[ "$NETWORK_MODE" == "private" ]]; then
+        if [[ -n "${REGISTRY_URL:-}" ]]; then
+            if registry_get "/v2/_catalog" >/dev/null 2>&1; then
+                printf "  [%b] %s\n" "$OK" "Registry reachable: $REGISTRY_URL"
+            else
+                printf "  [%b] %s\n" "$WARN" "Registry $REGISTRY_URL not reachable/authed — Registry > Test Connectivity"; issues=$((issues+1))
+            fi
+            local off=() svc ref
+            while IFS= read -r svc; do
+                [[ -z "$svc" ]] && continue
+                ref=$(get_service_image "$svc"); [[ -z "$ref" ]] && continue
+                [[ "$ref" == "$REGISTRY_URL/"* ]] || off+=("$svc")
+            done < <(get_services)
+            if [[ ${#off[@]} -eq 0 ]]; then
+                printf "  [%b] %s\n" "$OK" "All images resolve to the registry"
+            else
+                printf "  [%b] %s\n" "$WARN" "${#off[@]} service(s) resolve to Hub: ${off[*]} — Registry > Show Pull Sources"; issues=$((issues+1))
+            fi
+        else
+            printf "  [%b] %s\n" "$FAIL" "Private mode but REGISTRY_URL unset — Setup > Configure Registry Credentials"; issues=$((issues+1))
+        fi
+    else
+        printf "  [%b] %s\n" "$OK" "Open mode — builds enabled, pulls from Docker Hub"
+    fi
+
+    echo "--------------------------------------------------------"
+    [[ $issues -eq 0 ]] && success "Ready — all checks passed." || warn "$issues item(s) need attention (see above)."
 }
 
 ssl_check_expiry() {
@@ -668,24 +773,26 @@ menu_setup() {
         echo "Option 4 sets network mode (open/private) + label — it drives the"
         echo "registry, whether builds run, and which compose file is used."
         echo "--------------------------------------------------------"
-        echo "1. Check Prerequisites            docker · compose · jq · project"
-        echo "2. Validate Compose Config        resolve compose + .env"
-        echo "3. Check SSL Certificate Expiry"
-        echo "4. Switch Network Mode / Label    now: $NETWORK_MODE / $ENVIRONMENT"
-        echo "5. Connectivity (run / add / list)  guided — no manual file edit"
-        echo "6. (Re)select Compose Project     if auto-detection guessed wrong"
-        echo "7. Configure Registry Credentials Hub · internal · push target"
+        echo "1. Readiness Check (Doctor)       am I ready to deploy? — start here"
+        echo "2. Check Prerequisites            docker · compose · jq · project"
+        echo "3. Validate Compose Config        resolve compose + .env"
+        echo "4. Check SSL Certificate Expiry"
+        echo "5. Switch Network Mode / Label    now: $NETWORK_MODE / $ENVIRONMENT"
+        echo "6. Connectivity (run / add / list)  guided — no manual file edit"
+        echo "7. (Re)select Compose Project     if auto-detection guessed wrong"
+        echo "8. Configure Registry Credentials Hub · internal · push target"
         echo "0. Back to Main Menu"
         echo ""
         read -rp "Select Option : " OPT
         case $OPT in
-            1) check_prerequisites ;;
-            2) compose_validate ;;
-            3) ssl_check_expiry ;;
-            4) set_context ;;
-            5) menu_connectivity ;;
-            6) discover_compose_file ;;
-            7) configure_registry_credentials ;;
+            1) doctor ;;
+            2) check_prerequisites ;;
+            3) compose_validate ;;
+            4) ssl_check_expiry ;;
+            5) set_context ;;
+            6) menu_connectivity ;;
+            7) discover_compose_file ;;
+            8) configure_registry_credentials ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -1770,11 +1877,16 @@ env_preflight() {
         ok=1
     fi
 
-    # required = ${VAR} with no default/modifier (closing brace right after name)
+    # required = ${VAR} with no default/modifier (closing brace right after name).
+    # A var counts as satisfied if it's in .env OR already exported in this
+    # process's environment — deploy.sh exports REGISTRY_URL/DOCKER_USERNAME (and
+    # passes TAG inline), and docker compose interpolates from the environment
+    # too, so those must NOT be reported as missing just because they're not in .env.
     local required; required=$(grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "$COMPOSE_FILE" 2>/dev/null | sed -E 's/^\$\{|\}$//g' | sort -u)
     local missing=() n
     while IFS= read -r n; do
         [[ -z "$n" ]] && continue
+        [[ -n "${!n:-}" ]] && continue                       # provided via environment/export
         grep -qE "^[[:space:]]*$n=" "$ENV_FILE" || missing+=("$n")
     done <<< "$required"
     if [[ ${#missing[@]} -gt 0 ]]; then
@@ -2184,6 +2296,51 @@ pg_list_dbs(){ pg_sql "SELECT datname FROM pg_database WHERE datistemplate=false
 pg_conns()   { pg_sql "SELECT pid, usename, application_name, client_addr, state FROM pg_stat_activity ORDER BY state;"; }
 pg_sizes()   { pg_sql "SELECT datname, pg_size_pretty(pg_database_size(datname)) AS size FROM pg_database WHERE datistemplate=false ORDER BY 2 DESC;"; }
 
+# Top tables by total on-disk size (table + its indexes + toast), current DB.
+pg_table_sizes() {
+    pg_sql "SELECT n.nspname AS schema, c.relname AS table,
+                   pg_size_pretty(pg_total_relation_size(c.oid))                              AS total,
+                   pg_size_pretty(pg_relation_size(c.oid))                                    AS table_only,
+                   pg_size_pretty(pg_total_relation_size(c.oid) - pg_relation_size(c.oid))    AS indexes_toast
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog','information_schema')
+            ORDER BY pg_total_relation_size(c.oid) DESC
+            LIMIT 25;"
+}
+
+# Active (non-idle) queries, longest first — the "what's hammering the DB" view.
+pg_long_queries() {
+    pg_sql "SELECT pid, usename AS user, state,
+                   round(EXTRACT(EPOCH FROM (now() - query_start)))::int AS secs,
+                   left(regexp_replace(query, '\s+', ' ', 'g'), 80)       AS query
+            FROM pg_stat_activity
+            WHERE state <> 'idle' AND query_start IS NOT NULL
+              AND pid <> pg_backend_pid()
+            ORDER BY secs DESC NULLS LAST;"
+}
+
+# Terminate a chosen backend (rolls back its transaction). Lists first, then asks.
+pg_kill_query() {
+    pg_long_queries
+    local pid; read -rp "PID to terminate (blank = cancel): " pid
+    [[ -z "$pid" ]] && { info "Cancelled."; return; }
+    [[ "$pid" =~ ^[0-9]+$ ]] || { error "PID must be a number."; return 1; }
+    confirm "Terminate backend pid $pid? Its current transaction is rolled back." || { info "Aborted."; return; }
+    pg_sql "SELECT pg_terminate_backend($pid) AS terminated;" \
+        && { success "Sent terminate to pid $pid."; audit "PG-KILL" "pid=$pid"; }
+}
+
+# Who is blocking whom — sessions waiting on a lock and the PIDs holding it.
+pg_locks() {
+    pg_sql "SELECT a.pid           AS blocked_pid,
+                   a.usename       AS blocked_user,
+                   pg_blocking_pids(a.pid) AS blocking_pids,
+                   left(regexp_replace(a.query, '\s+', ' ', 'g'), 70) AS blocked_query
+            FROM pg_stat_activity a
+            WHERE cardinality(pg_blocking_pids(a.pid)) > 0
+            ORDER BY a.pid;"
+}
+
 # --- MinIO helpers (via a throwaway minio/mc container on the same network) ---
 minio_mc() {   # run: minio_mc <mc-subcommand...>
     require_project
@@ -2245,14 +2402,18 @@ menu_toolbox() {
         echo " 6. List Databases"
         echo " 7. Active Connections"
         echo " 8. Database Sizes"
+        echo " 9. Table Sizes                 top tables by total size"
+        echo "10. Long-Running Queries        active queries by duration"
+        echo "11. Kill a Query                terminate a backend pid"
+        echo "12. Blocking Locks              who blocks whom"
         echo " MINIO"
-        echo " 9. List Buckets"
-        echo "10. Disk Usage"
-        echo "11. Admin Info"
-        echo "12. Make Bucket"
+        echo "13. List Buckets"
+        echo "14. Disk Usage"
+        echo "15. Admin Info"
+        echo "16. Make Bucket"
         echo " NGINX"
-        echo "13. Test Config                 nginx -t"
-        echo "14. Reload Config               nginx -s reload (tests first)"
+        echo "17. Test Config                 nginx -t"
+        echo "18. Reload Config               nginx -s reload (tests first)"
         echo " 0. Back to Main Menu"
         echo ""
         read -rp "Select Option : " OPT
@@ -2265,12 +2426,16 @@ menu_toolbox() {
             6) pg_list_dbs ;;
             7) pg_conns ;;
             8) pg_sizes ;;
-            9) minio_buckets ;;
-            10) minio_du ;;
-            11) minio_admin ;;
-            12) minio_mkbucket ;;
-            13) nginx_test ;;
-            14) nginx_reload ;;
+            9) pg_table_sizes ;;
+            10) pg_long_queries ;;
+            11) pg_kill_query ;;
+            12) pg_locks ;;
+            13) minio_buckets ;;
+            14) minio_du ;;
+            15) minio_admin ;;
+            16) minio_mkbucket ;;
+            17) nginx_test ;;
+            18) nginx_reload ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -2640,7 +2805,7 @@ save_all_images() {
     tar -tzf "$out"   # so you can visually confirm it's not empty
     echo ""
     if confirm "Send this bundle to a server now (Remote Transfer)?"; then
-        transfer_send "$out"
+        transfer_send "$out" bundle
     else
         info "Later: Remote Transfer > Send a Bundle, then Registry > Import Bundle on the far side."
     fi
@@ -3444,7 +3609,21 @@ menu_backup() {
 # over SSH. Only .pem key PATHS are stored; passwords are never saved.
 
 servers_ensure_file() {
-    [[ -f "$SERVERS_FILE" ]] || printf '# name,host,user,port,keypath,dest_dir  (keypath blank = password each time)\n' > "$SERVERS_FILE"
+    [[ -f "$SERVERS_FILE" ]] || printf '# name,host,user,port,keypath,project_root  (keypath blank = password each time; project_root e.g. /opt/p9ekyc)\n' > "$SERVERS_FILE"
+}
+
+# Map an artifact type to its path UNDER a remote project root, mirroring the
+# LOCAL .deploy-data layout (BUNDLE_DIR/SINGLE_DIR/BACKUP_DIR) so the far side's
+# Import Bundle / Restore menus find the file with no manual moves. Unknown
+# types land in the project root itself.
+remote_path_for() {   # $1=type  $2=project_root
+    local root="${2%/}"
+    case "$1" in
+        bundle) echo "$root/.deploy-data/images/bundles" ;;
+        single) echo "$root/.deploy-data/images/singles" ;;
+        backup) echo "$root/.deploy-data/backups" ;;
+        *)      echo "$root" ;;
+    esac
 }
 
 # Guided add — validates and appends one clean CSV line (no hand-editing).
@@ -3463,8 +3642,8 @@ servers_add() {
         command -v cygpath >/dev/null 2>&1 && key=$(cygpath -u "$key" 2>/dev/null || echo "$key")
         [[ -f "$key" ]] || { error "Key file not found: $key"; return 1; }
     fi
-    read -rp "Default remote directory (e.g. /opt/transfers): " dest; dest=$(echo "$dest" | tr -d ',' | xargs)
-    [[ -z "$dest" ]] && { error "Remote directory required."; return 1; }
+    read -rp "Remote PROJECT ROOT (folder with docker-compose.yml / .deploy-data, e.g. /opt/p9ekyc): " dest; dest=$(echo "$dest" | tr -d ',' | xargs)
+    [[ -z "$dest" ]] && { error "Project root required."; return 1; }
     printf '%s,%s,%s,%s,%s,%s\n' "$name" "$host" "$user" "$port" "$key" "$dest" >> "$SERVERS_FILE"
     success "Added server '$name' ($user@$host:$port)."
     [[ -z "$key" ]] && warn "No key set — you'll be asked for a password on each transfer."
@@ -3474,7 +3653,7 @@ servers_list() {
     servers_ensure_file
     local rows; rows=$(grep -vE '^\s*(#|$)' "$SERVERS_FILE")
     [[ -z "$rows" ]] && { info "No servers saved yet (add one)."; return; }
-    printf "%-16s %-26s %-6s %-8s %s\n" "NAME" "USER@HOST" "PORT" "AUTH" "REMOTE DIR"
+    printf "%-16s %-26s %-6s %-8s %s\n" "NAME" "USER@HOST" "PORT" "AUTH" "PROJECT ROOT"
     echo "--------------------------------------------------------"
     local name host user port key dest
     while IFS=',' read -r name host user port key dest; do
@@ -3522,23 +3701,41 @@ pick_servers() {
     printf '%s\n' "${out[@]}"
 }
 
-# Send a local file/dir to one or more saved servers via scp.
+# Send a local file/dir to one or more saved servers via scp. The 2nd arg is the
+# artifact type (bundle|single|backup|file); it decides the remote subfolder
+# UNDER each server's project root (see remote_path_for) so the file lands where
+# the far side's Import/Restore menus already look. Targets are shown + confirmed
+# before anything is sent, and the remote folder is created if missing.
 transfer_send() {
-    local local_path="$1"
+    local local_path="$1" atype="${2:-file}"
     [[ -e "$local_path" ]] || { error "Local path not found: $local_path"; return 1; }
     local servers; servers=$(pick_servers) || return 1
-    local name host user port key dest ok=0 fail=0
-    while IFS=',' read -r name host user port key dest; do
+
+    local name host user port key root rdir ok=0 fail=0
+    echo ""; echo "Planned transfers — $(basename "$local_path")  (type: $atype):"
+    while IFS=',' read -r name host user port key root; do
         [[ -z "$name" ]] && continue
-        local opts=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
-        [[ -n "$key" ]] && opts+=(-i "$key")
-        [[ -n "$port" ]] && opts+=(-P "$port")
-        [[ -d "$local_path" ]] && opts+=(-r)
-        info "-> $name ($user@$host:${dest%/}/) $([[ -z "$key" ]] && echo '(password prompt)')"
-        if scp "${opts[@]}" "$local_path" "${user}@${host}:${dest%/}/"; then
-            success "   sent to $name"; ok=$((ok+1)); audit "SFTP-SEND" "file=$(basename "$local_path") -> $name($host) result=ok"
+        rdir=$(remote_path_for "$atype" "$root")
+        printf "  %-16s -> %s\n" "$name" "${user}@${host}:${rdir}/"
+    done <<< "$servers"
+    echo ""
+    confirm "Proceed with these transfers?" || { info "Aborted."; return; }
+
+    while IFS=',' read -r name host user port key root; do
+        [[ -z "$name" ]] && continue
+        rdir=$(remote_path_for "$atype" "$root")
+        local sshopts=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+        local scpopts=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+        [[ -n "$key" ]]  && { sshopts+=(-i "$key");  scpopts+=(-i "$key"); }
+        [[ -n "$port" ]] && { sshopts+=(-p "$port"); scpopts+=(-P "$port"); }   # ssh:-p  scp:-P
+        [[ -d "$local_path" ]] && scpopts+=(-r)
+        info "-> $name ($user@$host:${rdir}/) $([[ -z "$key" ]] && echo '(password prompt x2: mkdir + copy)')"
+        # scp won't create parent dirs — ensure the routed folder exists first.
+        ssh "${sshopts[@]}" "${user}@${host}" "mkdir -p '$rdir'" 2>/dev/null
+        if scp "${scpopts[@]}" "$local_path" "${user}@${host}:${rdir}/"; then
+            success "   sent to $name:$rdir"; ok=$((ok+1)); audit "SFTP-SEND" "file=$(basename "$local_path") type=$atype -> $name($host):$rdir result=ok"
         else
-            error "   FAILED to $name"; fail=$((fail+1)); audit "SFTP-SEND" "file=$(basename "$local_path") -> $name($host) result=fail"
+            error "   FAILED to $name"; fail=$((fail+1)); audit "SFTP-SEND" "file=$(basename "$local_path") type=$atype -> $name($host):$rdir result=fail"
         fi
     done <<< "$servers"
     echo ""; info "Sent OK: $ok   Failed: $fail"
@@ -3548,11 +3745,16 @@ transfer_send() {
 transfer_pull() {
     local servers; servers=$(pick_servers) || return 1
     servers=$(echo "$servers" | head -n1)   # pull is single-source
-    local name host user port key dest
-    IFS=',' read -r name host user port key dest <<< "$servers"
-    read -rp "Remote path to pull (default under $dest): " rpath; rpath=$(echo "$rpath" | xargs)
+    local name host user port key root
+    IFS=',' read -r name host user port key root <<< "$servers"
+    root="${root%/}"
+    info "Known remote locations under this server's project root ($root):"
+    info "  backups : $root/.deploy-data/backups"
+    info "  bundles : $root/.deploy-data/images/bundles"
+    info "  cron DB backups (db server only): ${root}_backups"
+    read -rp "Remote path to pull (absolute, or relative to $root): " rpath; rpath=$(echo "$rpath" | xargs)
     [[ -z "$rpath" ]] && { error "Remote path required."; return 1; }
-    [[ "$rpath" != /* ]] && rpath="${dest%/}/$rpath"
+    [[ "$rpath" != /* ]] && rpath="${root}/$rpath"
     read -rp "Local destination folder [.]: " ldir; ldir="${ldir:-.}"
     mkdir -p "$ldir" 2>/dev/null
     local opts=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -r)
@@ -3615,6 +3817,8 @@ menu_transfer() {
         echo "Move bundles/backups/files between hosts over SSH — the way"
         echo "around cross-subnet registry pulls. Uses a server's .pem key when"
         echo "set, else asks the password each time. Send targets are multi-select."
+        echo "Bundles/backups auto-land in the remote <root>/.deploy-data/... so the"
+        echo "far side's Import/Restore find them (targets shown + confirmed first)."
         echo "--------------------------------------------------------"
         echo " SEND  (this host -> server)"
         echo "1. Send a Bundle          pick a bundle + server(s)"
@@ -3629,11 +3833,11 @@ menu_transfer() {
         echo ""
         read -rp "Select Option : " OPT
         case $OPT in
-            1) local b; b=$(pick_bundle) && transfer_send "$b" ;;
-            2) local f; f=$(pick_backup_file '*.sql.gz minio_*/ backup_*.zip backup_*.tar.gz' 'backup') && transfer_send "$f" ;;
+            1) local b; b=$(pick_bundle) && transfer_send "$b" bundle ;;
+            2) local f; f=$(pick_backup_file '*.sql.gz minio_*/ backup_*.zip backup_*.tar.gz' 'backup') && transfer_send "$f" backup ;;
             3) local p; read -rp "Local file/folder path to send: " p; p=$(echo "$p" | xargs)
                command -v cygpath >/dev/null 2>&1 && p=$(cygpath -u "$p" 2>/dev/null || echo "$p")
-               [[ -n "$p" ]] && transfer_send "$p" || info "Cancelled." ;;
+               [[ -n "$p" ]] && transfer_send "$p" file || info "Cancelled." ;;
             4) transfer_pull ;;
             5) menu_servers ;;
             6) sftp_test_server ;;
@@ -3645,7 +3849,11 @@ menu_transfer() {
 }
 
 require_docker || warn "Continuing, but Docker actions will fail until the daemon is up."
-discover_compose_file   # initial project selection on startup
+if [[ ! -f "$CREDENTIALS_FILE" ]]; then
+    first_run_wizard        # first launch: guided setup (persists config, so runs once)
+else
+    discover_compose_file   # returning user: just re-select the saved project
+fi
 
 menu_row() { printf "  %2s. %-24s %s\n" "$1" "$2" "$3"; }
 
