@@ -47,8 +47,10 @@ DEFAULT_ENV_LABELS=(dev uat prod-db prod-admin prod-client)
 # Only the .pem PATH is stored; passwords are NEVER saved (prompted each time).
 SERVERS_FILE="$HOME/.deploy-servers.conf"
 
-COMPOSE_FILE_OPEN=""
-COMPOSE_FILE_PRIVATE=""
+# Preserve-on-source (not hard-reset) so a compose/project pick saved in
+# $CREDENTIALS_FILE (sourced above) survives a restart instead of being wiped.
+COMPOSE_FILE_OPEN="${COMPOSE_FILE_OPEN:-}"
+COMPOSE_FILE_PRIVATE="${COMPOSE_FILE_PRIVATE:-}"
 
 C_RESET="\033[0m"; C_RED="\033[31m"; C_GREEN="\033[32m"
 C_YELLOW="\033[33m"; C_BLUE="\033[34m"
@@ -255,6 +257,11 @@ discover_compose_file() {
     LOG_DIR="$PROJECT_DIR/.deploy-data/logs"
     BACKUP_DIR="$PROJECT_DIR/.deploy-data/backups"
     mkdir -p "$BUNDLE_DIR" "$SINGLE_DIR" "$LOG_DIR" "$BACKUP_DIR"
+
+    # Persist the resolved compose/project pick per mode so a manual selection
+    # (Setup > (Re)select Compose Project) sticks across restarts. Only after the
+    # first run has created $CREDENTIALS_FILE — before that the wizard owns setup.
+    [[ -f "$CREDENTIALS_FILE" ]] && save_all_registry_config >/dev/null 2>&1
 }
 
 dc() {
@@ -1073,6 +1080,7 @@ push_built_services() {
     logboth "  pushed:  ${pushed[*]:-none}"
     logboth "  skipped: ${skipped[*]:-none}"
     logboth "  failed:  ${failed[*]:-none}"
+    audit "PUSH" "tag=$VERSION pushed=${pushed[*]:-none} failed=${failed[*]:-none}"
     [[ ${#failed[@]} -eq 0 ]]
 }
 
@@ -1222,6 +1230,8 @@ save_all_registry_config() {
         [[ -n "${PUSH_TARGET:-}" ]]       && echo "PUSH_TARGET=\"$PUSH_TARGET\""
         [[ -n "${NETWORK_MODE:-}" ]]      && echo "NETWORK_MODE=\"$NETWORK_MODE\""
         [[ -n "${ENVIRONMENT:-}" ]]       && echo "DEPLOY_ENV=\"$ENVIRONMENT\""
+        [[ -n "${COMPOSE_FILE_OPEN:-}" ]]    && echo "COMPOSE_FILE_OPEN=\"$COMPOSE_FILE_OPEN\""
+        [[ -n "${COMPOSE_FILE_PRIVATE:-}" ]] && echo "COMPOSE_FILE_PRIVATE=\"$COMPOSE_FILE_PRIVATE\""
     } > "$CREDENTIALS_FILE"
     chmod 600 "$CREDENTIALS_FILE"
     success "Saved to $CREDENTIALS_FILE (mode 600)."
@@ -1533,6 +1543,7 @@ push_images() {
     done < <(get_services)
     echo ""
     [[ ${#failed[@]} -eq 0 ]] && success "All images pushed to: ${usable_targets[*]}" || error "Failed: ${failed[*]}"
+    audit "PUSH" "targets=${usable_targets[*]} tag=$VERSION result=$([[ ${#failed[@]} -eq 0 ]] && echo ok || echo "fail(${failed[*]})")"
 }
 
 pull_images() {
@@ -3995,7 +4006,129 @@ menu_backup() {
 # over SSH. Only .pem key PATHS are stored; passwords are never saved.
 
 servers_ensure_file() {
-    [[ -f "$SERVERS_FILE" ]] || printf '# name,host,user,port,keypath,project_root  (keypath blank = password each time; project_root e.g. /opt/p9ekyc)\n' > "$SERVERS_FILE"
+    [[ -f "$SERVERS_FILE" ]] || printf '# name,host,user,port,keypath,project_root,transport  (keypath blank = password each time; project_root e.g. /opt/p9ekyc; transport = registry|bundle, default registry)\n' > "$SERVERS_FILE"
+}
+
+# Parse one saved-server CSV line into named vars in the CALLER's scope. The 7th
+# field (transport) is optional for back-compat with pre-orchestration entries;
+# a blank/missing value defaults to "registry".
+#   parse_server "<csv>"  ->  sets S_NAME S_HOST S_USER S_PORT S_KEY S_ROOT S_TRANSPORT
+parse_server() {
+    IFS=',' read -r S_NAME S_HOST S_USER S_PORT S_KEY S_ROOT S_TRANSPORT <<< "$1"
+    S_TRANSPORT="${S_TRANSPORT:-registry}"
+    S_ROOT="${S_ROOT%/}"
+}
+
+# Build the ssh option array for a parsed server into the named array (caller
+# passes the array name). Mirrors transfer_send's opts (accept-new host key,
+# key file, port, connect timeout). Use as: _ssh_opts_into MYOPTS
+_ssh_opts_into() {
+    local -n _o="$1"
+    _o=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+    [[ -n "$S_KEY" ]]  && _o+=(-i "$S_KEY")
+    [[ -n "$S_PORT" ]] && _o+=(-p "$S_PORT")   # ssh uses -p
+}
+
+# Run a command on a saved server over SSH; streams output, returns the remote
+# exit code. $1 = server CSV line, $2 = remote command string. With a .pem key
+# it's non-interactive; password auth prompts once per call (prefer keys).
+remote_exec() {
+    local csv="$1" cmd="$2"
+    parse_server "$csv"
+    local opts; _ssh_opts_into opts
+    ssh "${opts[@]}" "${S_USER}@${S_HOST}" "$cmd"
+}
+
+# Capture a remote command's stdout into a variable (quiet; errors -> empty).
+# Used by env propagation to fetch the tier's compose + .env. Returns ssh's rc.
+remote_capture() {
+    local csv="$1" cmd="$2"
+    parse_server "$csv"
+    local opts; _ssh_opts_into opts
+    ssh "${opts[@]}" "${S_USER}@${S_HOST}" "$cmd" 2>/dev/null
+}
+
+# Write a local file to a remote path (pipes over ssh; creates/overwrites atomically
+# enough for a .env). $1=csv $2=localfile $3=remotepath. Returns ssh rc.
+remote_put_file() {
+    parse_server "$1"
+    local opts; _ssh_opts_into opts
+    ssh "${opts[@]}" "${S_USER}@${S_HOST}" "cat > '$3'" < "$2"
+}
+
+# --- env value helpers (shared by env propagation) ---
+_env_val() { grep -E "^[[:space:]]*$1=" "$2" 2>/dev/null | head -n1 | cut -d= -f2-; }
+_env_has() { grep -qE "^[[:space:]]*$1=" "$2" 2>/dev/null; }
+_env_mask() { case "$1" in *PASSWORD|*SECRET|*KEY|*TOKEN|*PASS) echo "****";; *) echo "$2";; esac; }
+
+# Propagate env vars from the UAT master .env to selected tier(s). For each tier
+# it reads THAT tier's OWN compose (over SSH) to learn which keys it needs — this
+# is the fix for the single-UAT-compose vs 3-tier-split mismatch. Only needed keys
+# are pushed (other tiers' secrets never land on the box). $1 = dryrun | apply.
+orch_env_sync() {
+    local mode="${1:-dryrun}"
+    need_project_env || return 1                 # local master .env must exist
+    local servers; servers=$(pick_servers) || return 1
+    local csv
+    while IFS= read -r csv; do
+        [[ -z "$csv" ]] && continue
+        parse_server "$csv"
+        echo ""; info "== Tier: $S_NAME ($S_USER@$S_HOST:$S_ROOT) =="
+        local tc te; tc=$(mktemp); te=$(mktemp)
+        remote_capture "$csv" "cat '$S_ROOT/docker-compose.yml'" > "$tc"
+        if [[ ! -s "$tc" ]]; then
+            error "  Cannot read $S_ROOT/docker-compose.yml on $S_NAME (unreachable or missing) — skipped."
+            rm -f "$tc" "$te"; continue
+        fi
+        remote_capture "$csv" "cat '$S_ROOT/.env' 2>/dev/null" > "$te"   # may be empty
+
+        local needed; needed=$(grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*' "$tc" | sed 's/^\${//' | sort -u)
+        local adds=() conflicts=() same=() nomaster=() k mval tval
+        while IFS= read -r k; do
+            [[ -z "$k" ]] && continue
+            if ! _env_has "$k" "$ENV_FILE"; then nomaster+=("$k"); continue; fi
+            mval=$(_env_val "$k" "$ENV_FILE")
+            if ! _env_has "$k" "$te"; then adds+=("$k")
+            else tval=$(_env_val "$k" "$te"); [[ "$tval" == "$mval" ]] && same+=("$k") || conflicts+=("$k"); fi
+        done <<< "$needed"
+
+        printf "  needs %s key(s) | ADD %s | CONFLICT %s | SAME %s\n" \
+            "$(echo "$needed" | grep -c .)" "${#adds[@]}" "${#conflicts[@]}" "${#same[@]}"
+        [[ ${#nomaster[@]} -gt 0 ]] && warn "  NOT IN MASTER .env (add these to UAT first): ${nomaster[*]}"
+        if [[ ${#adds[@]} -gt 0 || ${#conflicts[@]} -gt 0 ]]; then
+            echo "  proposed (secrets masked):"
+            for k in "${adds[@]}";      do printf "    + %-28s %s\n" "$k" "$(_env_mask "$k" "$(_env_val "$k" "$ENV_FILE")")"; done
+            for k in "${conflicts[@]}"; do printf "    ~ %-28s tier:%s -> master:%s\n" "$k" "$(_env_mask "$k" "$(_env_val "$k" "$te")")" "$(_env_mask "$k" "$(_env_val "$k" "$ENV_FILE")")"; done
+        fi
+
+        if [[ "$mode" == "dryrun" ]]; then rm -f "$tc" "$te"; continue; fi
+        if [[ ${#adds[@]} -eq 0 && ${#conflicts[@]} -eq 0 ]]; then
+            success "  Nothing to change on $S_NAME."; rm -f "$tc" "$te"; continue
+        fi
+
+        local do_conflicts=0
+        [[ ${#conflicts[@]} -gt 0 ]] && { confirm "  Overwrite ${#conflicts[@]} differing value(s) on $S_NAME?" && do_conflicts=1; }
+        confirm "  Apply to $S_NAME's .env?" || { info "  Skipped $S_NAME."; rm -f "$tc" "$te"; continue; }
+
+        local merged; merged=$(mktemp); cp "$te" "$merged"
+        for k in "${adds[@]}"; do printf '%s=%s\n' "$k" "$(_env_val "$k" "$ENV_FILE")" >> "$merged"; done
+        if [[ $do_conflicts -eq 1 ]]; then
+            for k in "${conflicts[@]}"; do
+                grep -vE "^[[:space:]]*$k=" "$merged" > "$merged.t" && mv "$merged.t" "$merged"
+                printf '%s=%s\n' "$k" "$(_env_val "$k" "$ENV_FILE")" >> "$merged"
+            done
+        fi
+        local ts; ts=$(date +%Y%m%d_%H%M%S)
+        remote_exec "$csv" "cp '$S_ROOT/.env' '$S_ROOT/.env.bak.$ts' 2>/dev/null || true"
+        if remote_put_file "$csv" "$merged" "$S_ROOT/.env"; then
+            success "  Updated $S_NAME:.env (backup .env.bak.$ts) — added ${#adds[@]}$([[ $do_conflicts -eq 1 ]] && echo ", overwrote ${#conflicts[@]}")."
+            audit "ENV-PROPAGATE" "tier=$S_NAME add=${#adds[@]} overwrite=$([[ $do_conflicts -eq 1 ]] && echo ${#conflicts[@]} || echo 0)"
+            info "  Next: Release to $S_NAME (or Update locally there) to apply the new values."
+        else
+            error "  Failed to write .env on $S_NAME."
+        fi
+        rm -f "$tc" "$te" "$merged"
+    done <<< "$servers"
 }
 
 # Map an artifact type to its path UNDER a remote project root, mirroring the
@@ -4030,8 +4163,12 @@ servers_add() {
     fi
     read -rp "Remote PROJECT ROOT (folder with docker-compose.yml / .deploy-data, e.g. /opt/p9ekyc): " dest; dest=$(echo "$dest" | tr -d ',' | xargs)
     [[ -z "$dest" ]] && { error "Project root required."; return 1; }
-    printf '%s,%s,%s,%s,%s,%s\n' "$name" "$host" "$user" "$port" "$key" "$dest" >> "$SERVERS_FILE"
-    success "Added server '$name' ($user@$host:$port)."
+    local transport
+    read -rp "Image transport for releases — registry | bundle [registry]: " transport
+    transport=$(echo "$transport" | tr -d ', ' | tr '[:upper:]' '[:lower:]')
+    [[ "$transport" == "bundle" ]] || transport="registry"
+    printf '%s,%s,%s,%s,%s,%s,%s\n' "$name" "$host" "$user" "$port" "$key" "$dest" "$transport" >> "$SERVERS_FILE"
+    success "Added server '$name' ($user@$host:$port) — transport: $transport."
     [[ -z "$key" ]] && warn "No key set — you'll be asked for a password on each transfer."
 }
 
@@ -4039,12 +4176,12 @@ servers_list() {
     servers_ensure_file
     local rows; rows=$(grep -vE '^\s*(#|$)' "$SERVERS_FILE")
     [[ -z "$rows" ]] && { info "No servers saved yet (add one)."; return; }
-    printf "%-16s %-26s %-6s %-8s %s\n" "NAME" "USER@HOST" "PORT" "AUTH" "PROJECT ROOT"
+    printf "%-16s %-26s %-6s %-8s %-9s %s\n" "NAME" "USER@HOST" "PORT" "AUTH" "TRANSPORT" "PROJECT ROOT"
     echo "--------------------------------------------------------"
-    local name host user port key dest
-    while IFS=',' read -r name host user port key dest; do
+    local name host user port key dest transport
+    while IFS=',' read -r name host user port key dest transport; do
         [[ -z "$name" || "$name" == \#* ]] && continue
-        printf "%-16s %-26s %-6s %-8s %s\n" "$name" "$user@$host" "$port" "$([[ -n "$key" ]] && echo key || echo password)" "$dest"
+        printf "%-16s %-26s %-6s %-8s %-9s %s\n" "$name" "$user@$host" "$port" "$([[ -n "$key" ]] && echo key || echo password)" "${transport:-registry}" "$dest"
     done <<< "$rows"
 }
 
@@ -4062,6 +4199,172 @@ servers_remove() {
     cp "$SERVERS_FILE" "$SERVERS_FILE.bak.$(date +%Y%m%d_%H%M%S)" 2>/dev/null
     grep -vxF "$target" "$SERVERS_FILE" > "$SERVERS_FILE.tmp" && mv "$SERVERS_FILE.tmp" "$SERVERS_FILE"
     success "Removed ${target%%,*}."
+}
+
+# Non-interactive scp of one local file/dir to a KNOWN server (no pick_servers).
+# $1=csv $2=localpath $3=artifact-type. Creates the routed remote dir. Returns scp rc.
+transfer_send_to() {
+    parse_server "$1"
+    local rdir; rdir=$(remote_path_for "$3" "$S_ROOT")
+    local sopts=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+    [[ -n "$S_KEY" ]]  && sopts+=(-i "$S_KEY")
+    [[ -n "$S_PORT" ]] && sopts+=(-P "$S_PORT")     # scp uses -P
+    [[ -d "$2" ]] && sopts+=(-r)
+    remote_exec "$1" "mkdir -p '$rdir'" >/dev/null 2>&1
+    scp "${sopts[@]}" "$2" "${S_USER}@${S_HOST}:${rdir}/"
+}
+
+# From a tier's compose FILE, print the concrete image refs it will run at $ver,
+# resolving ${REGISTRY_URL} and ${TAG}/${TAG:-default}. This is what a bundle for
+# that tier MUST contain (same names, or the tier's `up` won't find the images).
+_resolve_tier_images() {   # $1=compose_file  $2=ver
+    local reg="${REGISTRY_URL:-}" ver="$2"
+    grep -E '^[[:space:]]*image:' "$1" \
+      | sed -E 's/^[[:space:]]*image:[[:space:]]*//; s/^["'\'']//; s/["'\'']$//' \
+      | sed -e "s#\${REGISTRY_URL}#${reg}#g" -e "s#\$REGISTRY_URL#${reg}#g" \
+            -e "s#\${TAG:-[^}]*}#${ver}#g" -e "s#\${TAG}#${ver}#g" -e "s#\$TAG#${ver}#g" \
+      | sed '/^$/d' | sort -u
+}
+
+# Sanity + auto-pick: fetch a tier's compose, resolve the image refs it needs at
+# $ver, and show which are PRESENT locally on UAT (shippable in a bundle) vs
+# MISSING. Populates global TIER_PRESENT_REFS with the shippable refs. Because the
+# refs come from the tier's OWN compose, a bundle built from them can't have the
+# name-mismatch footgun. Returns 1 if the tier compose can't be read.
+tier_image_plan() {   # $1=csv  $2=ver
+    parse_server "$1"
+    local tc; tc=$(mktemp)
+    remote_capture "$1" "cat '$S_ROOT/docker-compose.yml'" > "$tc"
+    if [[ ! -s "$tc" ]]; then error "Cannot read $S_ROOT/docker-compose.yml on $S_NAME."; rm -f "$tc"; return 1; fi
+    local refs=() r; while IFS= read -r r; do [[ -n "$r" ]] && refs+=("$r"); done < <(_resolve_tier_images "$tc" "$2")
+    rm -f "$tc"
+    TIER_PRESENT_REFS=()
+    [[ ${#refs[@]} -eq 0 ]] && { warn "  No image: refs found in $S_NAME compose."; return 0; }
+    echo "  IMAGE PLAN — $S_NAME (tag: $2)"
+    printf "  %-46s %s\n" "IMAGE REF (as the tier will run it)" "LOCAL"
+    local missing=0
+    for r in "${refs[@]}"; do
+        if docker image inspect "$r" >/dev/null 2>&1; then
+            printf "  %-46s %b\n" "$r" "${C_GREEN}present${C_RESET}"; TIER_PRESENT_REFS+=("$r")
+        else
+            printf "  %-46s %b\n" "$r" "${C_RED}MISSING${C_RESET}"; missing=$((missing + 1))
+        fi
+    done
+    [[ $missing -gt 0 ]] && warn "  $missing image(s) not present locally on UAT — build/pull/retag them here first (they can't be bundled)."
+    return 0
+}
+
+# Build a bundle tar.gz from an explicit list of image refs (quiet; prints the
+# bundle path on stdout). Used to auto-assemble exactly what a bundle tier needs.
+_bundle_from_refs() {   # $@ = refs
+    local ts base dir out r n=0
+    ts=$(date +%Y%m%d_%H%M%S); base="${ENVIRONMENT}_tierbundle_${ts}"
+    dir="$BUNDLE_DIR/$base"; mkdir -p "$dir"; : > "$dir/manifest.tsv"
+    for r in "$@"; do
+        local f="$dir/${r//[:\/]/_}.tar.gz"
+        if ( docker save "$r" | gzip > "$f" ) 2>/dev/null; then printf '%s\t%s\n' "$r" "$r" >> "$dir/manifest.tsv"; n=$((n + 1)); fi
+    done
+    [[ $n -eq 0 ]] && { rm -rf "$dir"; return 1; }
+    out="${dir}_${n}img.tar.gz"; ( tar -czf "$out" -C "$BUNDLE_DIR" "$base" ) 2>/dev/null; rm -rf "$dir"
+    echo "$out"
+}
+
+# Standalone preflight: show the image plan for selected tier(s) at a tag.
+orch_image_plan() {
+    require_project
+    local servers; servers=$(pick_servers) || return 1
+    local ver; read -rp "Tag to check [latest]: " ver; ver="${ver:-latest}"
+    local csv
+    while IFS= read -r csv; do
+        [[ -z "$csv" ]] && continue
+        parse_server "$csv"
+        echo ""; info "== $S_NAME (transport: $S_TRANSPORT) =="
+        tier_image_plan "$csv" "$ver"
+    done <<< "$servers"
+}
+
+# Release to selected tier(s), transport-aware. registry: remote `docker compose
+# pull`; bundle: AUTO-build a bundle of exactly the images the tier's compose needs
+# (see tier_image_plan) + ship + remote `docker load`. Both then run the
+# update_stack sequence REMOTELY (pull/load -> migrate-if-flyway -> force-recreate)
+# with `set -e` so a bad migration aborts before containers are recreated.
+orch_release() {
+    require_project
+    [[ -z "${REGISTRY_URL:-}" ]] && warn "REGISTRY_URL not set — registry-transport tiers can't resolve \${REGISTRY_URL}/... images."
+    local servers; servers=$(pick_servers) || return 1
+    get_version_for_deploy || return 1
+    local ver="$VERSION" csv
+    while IFS= read -r csv; do
+        [[ -z "$csv" ]] && continue
+        parse_server "$csv"
+        echo ""; info "== Release to $S_NAME  (transport: $S_TRANSPORT, tag: $ver) =="
+        confirm "  Proceed with $S_NAME?" || { info "  Skipped $S_NAME."; continue; }
+
+        if [[ "$S_TRANSPORT" == "bundle" ]]; then
+            info "  Resolving the images $S_NAME needs (tag $ver)..."
+            tier_image_plan "$csv" "$ver" || { error "  Skipping $S_NAME."; continue; }
+            if [[ ${#TIER_PRESENT_REFS[@]} -eq 0 ]]; then
+                error "  No shippable images present locally on UAT — build/pull them here, then retry. Skipping $S_NAME."; continue
+            fi
+            confirm "  Build a bundle of the ${#TIER_PRESENT_REFS[@]} present image(s) and ship to $S_NAME?" || { info "  Skipped $S_NAME."; continue; }
+            local bf; bf=$(_bundle_from_refs "${TIER_PRESENT_REFS[@]}") || { error "  Bundle build failed — skipping $S_NAME."; continue; }
+            info "  Shipping $(basename "$bf") to $S_NAME ..."
+            transfer_send_to "$csv" "$bf" bundle || { error "  Transfer failed — skipping $S_NAME."; continue; }
+            info "  Loading bundle on $S_NAME ..."
+            remote_exec "$csv" "cd '$S_ROOT' && b=\$(ls -t .deploy-data/images/bundles/*.tar.gz 2>/dev/null | head -n1); [ -z \"\$b\" ] && { echo 'no bundle found on tier'; exit 1; }; tmp=\$(mktemp -d); tar -xzf \"\$b\" -C \"\$tmp\"; find \"\$tmp\" -name '*.tar.gz' -exec sh -c 'gunzip -c \"\$1\" | docker load' _ {} \\; ; rm -rf \"\$tmp\"" \
+                || { error "  Remote load failed — skipping $S_NAME."; continue; }
+        fi
+
+        local script="set -e; cd '$S_ROOT'; export REGISTRY_URL='${REGISTRY_URL:-}' TAG='$ver'; "
+        [[ "$S_TRANSPORT" == "registry" ]] && script+="echo '[pull]'; docker compose --env-file .env pull || echo 'pull failed — using local images'; "
+        script+="if docker compose --env-file .env config --services | grep -qx flyway; then echo '[flyway] migrate'; docker compose --env-file .env run --rm flyway migrate; fi; "
+        script+="echo '[up]'; docker compose --env-file .env up -d --force-recreate --remove-orphans"
+        if remote_exec "$csv" "$script"; then
+            record_deployed_version "$ver" "release->$S_NAME($S_TRANSPORT)"
+            success "  Released to $S_NAME (tag: $ver)."
+            audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=ok"
+        else
+            error "  Release to $S_NAME FAILED (see remote output above)."
+            audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=fail"
+        fi
+    done <<< "$servers"
+}
+
+# Read-only: docker compose ps on selected tier(s).
+orch_remote_status() {
+    local servers; servers=$(pick_servers) || return 1
+    local csv
+    while IFS= read -r csv; do
+        [[ -z "$csv" ]] && continue
+        parse_server "$csv"
+        echo ""; info "== $S_NAME ($S_HOST) =="
+        remote_exec "$csv" "cd '$S_ROOT' && docker compose ps" || warn "  (unreachable or compose error)"
+    done <<< "$servers"
+}
+
+# Read-only: tail logs from ONE tier (optionally one service).
+orch_remote_logs() {
+    local servers; servers=$(pick_servers) || return 1
+    local csv; csv=$(echo "$servers" | head -n1)
+    parse_server "$csv"
+    local svc; read -rp "Service (blank = all): " svc; svc=$(echo "$svc" | xargs)
+    local n; read -rp "Lines to tail [200]: " n; n=$(echo "$n" | tr -cd '0-9'); n="${n:-200}"
+    info "Last $n lines from $S_NAME ${svc:+($svc)} ..."
+    remote_exec "$csv" "cd '$S_ROOT' && docker compose logs --tail $n $svc"
+}
+
+# Connectivity + readiness check for selected tier(s): SSH reachable, project
+# root present, compose/.env there, docker available.
+orch_tier_check() {
+    local servers; servers=$(pick_servers) || return 1
+    local csv
+    while IFS= read -r csv; do
+        [[ -z "$csv" ]] && continue
+        parse_server "$csv"
+        echo ""; info "== $S_NAME ($S_USER@$S_HOST:$S_PORT · transport: $S_TRANSPORT) =="
+        remote_exec "$csv" "if cd '$S_ROOT' 2>/dev/null; then echo 'root OK: $S_ROOT'; ls -1 docker-compose.yml .env 2>/dev/null || echo 'WARN: docker-compose.yml/.env missing in root'; docker --version 2>/dev/null || echo 'WARN: docker not found'; else echo 'FAIL: cannot cd to $S_ROOT'; fi" \
+            || warn "  SSH failed for $S_NAME (host/port/key/firewall)."
+    done <<< "$servers"
 }
 
 # Multi-select over saved servers; prints chosen CSV lines (menu -> stderr).
@@ -4234,6 +4537,48 @@ menu_transfer() {
     done
 }
 
+# --- Release Orchestration (UAT control node -> prod tiers) ---
+menu_orchestrate() {
+    while true; do
+        banner
+        echo "RELEASE ORCHESTRATION — control node -> prod tiers"
+        echo "--------------------------------------------------------"
+        echo "From UAT: sync env + release (ship/pull -> migrate -> deploy) to the"
+        echo "tiers over SSH. Per-tier transport (registry|bundle) is set in Manage"
+        echo "Tiers. Start/stop stays LOCAL on each tier machine. Registry-transport"
+        echo "tiers must already be 'docker login'ed to the registry."
+        echo "--------------------------------------------------------"
+        echo " TIERS"
+        echo "1. Manage Tiers                 add / list / remove (servers + transport)"
+        echo "2. Tier Readiness Check         ssh · project root · compose/.env · docker"
+        echo " ENV"
+        echo "3. Env Diff vs Tier(s)          dry-run: what would change (needed keys)"
+        echo "4. Propagate Env to Tier(s)     push needed keys (preview + confirm, backup)"
+        echo " RELEASE"
+        echo "5. Tier Image Plan (preflight)  what would ship + local presence (bundle)"
+        echo "6. Release to Tier(s)           ship/pull -> migrate -> deploy (by transport)"
+        echo " OBSERVE  (read-only)"
+        echo "7. Remote Status                docker compose ps"
+        echo "8. Remote Logs (tail)           last N lines from a tier"
+        echo "0. Back to Main Menu"
+        echo ""
+        read -rp "Select Option : " OPT
+        case $OPT in
+            1) menu_servers ;;
+            2) orch_tier_check ;;
+            3) orch_env_sync dryrun ;;
+            4) orch_env_sync apply ;;
+            5) orch_image_plan ;;
+            6) orch_release ;;
+            7) orch_remote_status ;;
+            8) orch_remote_logs ;;
+            0) return ;;
+            *) error "Invalid option" ;;
+        esac
+        pause
+    done
+}
+
 require_docker || warn "Continuing, but Docker actions will fail until the daemon is up."
 if [[ ! -f "$CREDENTIALS_FILE" ]]; then
     first_run_wizard        # first launch: guided setup (persists config, so runs once)
@@ -4274,6 +4619,7 @@ main_status_line() {
 #   BUILD & SHIP        5 menu_build · 6 menu_registry · 7 menu_release
 #   DATA & STORAGE      8 menu_backup · 9 menu_images · 10 menu_volumes · 11 menu_transfer
 #   SYSTEM & UTILITY    12 menu_setup · 13 menu_env · 14 menu_system
+#   ORCHESTRATION       15 menu_orchestrate  (UAT control node -> prod tiers)
 # Placement rule of thumb: acts on THIS project's containers -> Service Ops;
 # produces/ships images -> Build & Ship; persistent data/artifacts -> Data;
 # tool/host/diagnostics -> System & Utility.
@@ -4300,6 +4646,8 @@ while true; do
     menu_row 12 "Setup & Diagnostics"   "prereqs · validate · network mode · connectivity"
     menu_row 13 "Environment (.env)"    "view · edit · audit · drift"
     menu_row 14 "System & Host"         "action log · cleanup · daemon · force-kill (host-wide)"
+    echo " ORCHESTRATION  (from the UAT control node)"
+    menu_row 15 "Release Orchestration" "env sync · release to prod tiers over SSH"
     echo ""
     menu_row 0  "Exit" ""
     echo ""
@@ -4319,6 +4667,7 @@ while true; do
         12) menu_setup ;;
         13) menu_env ;;
         14) menu_system ;;
+        15) menu_orchestrate ;;
         0) exit 0 ;;
         *) error "Invalid option"; pause ;;
     esac
