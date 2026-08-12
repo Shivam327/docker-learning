@@ -1771,6 +1771,42 @@ registry_coverage() {
     info "NO = not yet pushed/synced to this registry (Registry > Sync or Push)."
 }
 
+# Read-only "which image transfer do I use?" guide — the image-movement area has
+# many overlapping doors (Push/Pull/Sync/Mirror/Import/Save-Load/SFTP); this maps
+# each to a situation so you don't have to guess.
+transfer_guide() {
+    echo "WHICH IMAGE TRANSFER DO I USE?"
+    echo "--------------------------------------------------------"
+    echo "Answer where you are, then use the arrow:"
+    echo ""
+    echo "  On the OPEN build box, just built images"
+    echo "     -> Build & Push  (or Registry > Push Images) : publish to Hub/registry"
+    echo ""
+    echo "  On a PRIVATE host, want to run the current images"
+    echo "     -> Service Lifecycle > Update  (pulls for you)"
+    echo "        or Registry > Pull Images    : registry -> this host"
+    echo ""
+    echo "  A box that reaches BOTH Hub AND the internal registry"
+    echo "     -> Registry > Sync Hub -> Registry : copy the APP images Hub -> internal"
+    echo "     -> Registry > Mirror an Image      : add ONE base image (postgres/minio/nginx)"
+    echo ""
+    echo "  AIR-GAPPED (build box can't reach the registry at all)"
+    echo "     1. Images & Bundles > Save Image(s) -> Bundle   (make a .tar)"
+    echo "     2. Remote Transfer (SFTP) > Send a Bundle        (carry it across)"
+    echo "     3. Registry > Import Bundle -> Registry          (load + push on far side)"
+    echo "--------------------------------------------------------"
+    echo "One-liners:"
+    echo "  Push    local built images  -> target (Hub/registry)"
+    echo "  Pull    target              -> this host"
+    echo "  Sync    Hub app images      -> internal registry (needs both reachable)"
+    echo "  Mirror  one Hub base image  -> internal registry"
+    echo "  Import  a transferred bundle-> internal registry (air-gap far side)"
+    echo "  Save/Load  images <-> .tar bundle (offline, no network path)"
+    echo "  SFTP    the transport that carries a bundle/backup host -> host"
+    echo "--------------------------------------------------------"
+    echo "Tip: Registry > Show Pull Sources shows where each service resolves FROM."
+}
+
 menu_registry() {
     while true; do
         banner
@@ -1794,6 +1830,7 @@ menu_registry() {
         echo " CONFIG"
         echo "10. Registry Status               show current config"
         echo "11. Test Registry Connectivity"
+        echo "12. Which transfer do I use?      guide — push/pull/sync/mirror/bundle"
         echo "0. Back to Main Menu"
         echo ""
         read -rp "Select Option : " OPT
@@ -1809,6 +1846,7 @@ menu_registry() {
             9) mirror_image ;;
             10) registry_status ;;
             11) test_registry_connectivity ;;
+            12) transfer_guide ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -4205,6 +4243,29 @@ fi
 
 menu_row() { printf "  %2s. %-24s %s\n" "$1" "$2" "$3"; }
 
+# Compact one-line status for the MAIN MENU only (not banner() — keeps submenus
+# fast). Instant, always-safe bits first (last tag from the history file); the
+# docker bits run only when the daemon answers and are timeout-guarded so a
+# down/slow daemon can never hang the menu.
+main_status_line() {
+    local last_tag="-" hist
+    hist=$(version_history_file 2>/dev/null)
+    [[ -f "$hist" ]] && last_tag=$(awk -F'\t' -v e="$ENVIRONMENT" '$2==e{t=$3} END{print (t==""?"-":t)}' "$hist")
+
+    if [[ -z "$COMPOSE_FILE" ]]; then
+        printf 'status: <no project> · last tag: %s\n' "$last_tag"
+    elif docker info >/dev/null 2>&1; then
+        # Call `docker compose` DIRECTLY (not the dc()/get_services() shell
+        # functions) — `timeout` only guards external commands, not functions.
+        local running total
+        running=$(timeout 6 docker compose -f "$COMPOSE_FILE" --project-directory "$PROJECT_DIR" ps --services 2>/dev/null | grep -c .)
+        total=$(timeout 6 docker compose -f "$COMPOSE_FILE" --project-directory "$PROJECT_DIR" config --services 2>/dev/null | grep -c .)
+        printf 'status: %s/%s up · last tag: %s\n' "${running:-0}" "${total:-0}" "$last_tag"
+    else
+        printf 'status: docker down · last tag: %s\n' "$last_tag"
+    fi
+}
+
 
 # --- Main menu ---
 # Menu taxonomy — keep new actions in the right domain and update all three
@@ -4218,6 +4279,7 @@ menu_row() { printf "  %2s. %-24s %s\n" "$1" "$2" "$3"; }
 # tool/host/diagnostics -> System & Utility.
 while true; do
     banner
+    main_status_line
     echo "MAIN MENU"
     echo "========================================================"
     echo " SERVICE OPERATIONS"
