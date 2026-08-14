@@ -40,6 +40,14 @@ ENVIRONMENT="${DEPLOY_ENV:-}"
 # Switch Network Mode), so exporting once here is enough.
 export DOCKER_USERNAME REGISTRY_URL
 
+# Build/pull for the amd64 fleet regardless of build host (Windows Docker Desktop
+# already defaults to linux/amd64; this also protects against ARM build hosts).
+# BUILDX_NO_DEFAULT_ATTESTATIONS drops the BuildKit provenance/SBOM attestation so
+# `docker push` stops warning "only the available single-platform image was pushed"
+# (an unknown env var is harmlessly ignored on older Docker — safer than a flag).
+export DOCKER_DEFAULT_PLATFORM="${DOCKER_DEFAULT_PLATFORM:-linux/amd64}"
+export BUILDX_NO_DEFAULT_ATTESTATIONS="${BUILDX_NO_DEFAULT_ATTESTATIONS:-1}"
+
 ENV_LABELS_FILE="$HOME/.deploy-environments.conf"
 DEFAULT_ENV_LABELS=(dev uat prod-db prod-admin prod-client)
 
@@ -102,7 +110,11 @@ audit() {
 
 confirm() {
     local msg="$1"
-    read -rp "$(echo -e "${C_YELLOW}${msg} [y/N]: ${C_RESET}")" REPLY
+    # Read from the controlling terminal explicitly: confirm() is often called
+    # inside `while … done <<< "$list"` loops whose stdin is the list, not the
+    # keyboard — without </dev/tty the read hits EOF and every prompt auto-answers
+    # "No" (e.g. Release Orchestration silently skipping a tier).
+    read -rp "$(echo -e "${C_YELLOW}${msg} [y/N]: ${C_RESET}")" REPLY </dev/tty
     [[ "$REPLY" =~ ^[Yy]$ ]]
 }
 
@@ -4036,7 +4048,7 @@ remote_exec() {
     local csv="$1" cmd="$2"
     parse_server "$csv"
     local opts; _ssh_opts_into opts
-    ssh "${opts[@]}" "${S_USER}@${S_HOST}" "$cmd"
+    ssh -n "${opts[@]}" "${S_USER}@${S_HOST}" "$cmd"
 }
 
 # Capture a remote command's stdout into a variable (quiet; errors -> empty).
@@ -4045,7 +4057,7 @@ remote_capture() {
     local csv="$1" cmd="$2"
     parse_server "$csv"
     local opts; _ssh_opts_into opts
-    ssh "${opts[@]}" "${S_USER}@${S_HOST}" "$cmd" 2>/dev/null
+    ssh -n "${opts[@]}" "${S_USER}@${S_HOST}" "$cmd" 2>/dev/null
 }
 
 # Write a local file to a remote path (pipes over ssh; creates/overwrites atomically
@@ -4146,6 +4158,23 @@ remote_path_for() {   # $1=type  $2=project_root
 }
 
 # Guided add — validates and appends one clean CSV line (no hand-editing).
+# Verify a saved-server line points at a usable project root — docker-compose.yml
+# present (required for Release/Env orchestration), .env recommended. Non-fatal:
+# prints findings; returns 0 if compose found, 1 if missing/unreachable/auth-fail.
+server_verify_root() {   # $1 = server csv
+    parse_server "$1"
+    info "Checking $S_ROOT on $S_HOST for docker-compose.yml ..."
+    if remote_exec "$1" "test -f '$S_ROOT/docker-compose.yml'" >/dev/null 2>&1; then
+        success "  Found docker-compose.yml in $S_ROOT."
+        remote_exec "$1" "test -f '$S_ROOT/.env'" >/dev/null 2>&1 \
+            && success "  Found .env." \
+            || warn "  .env not found in $S_ROOT — Env Propagate / Release will need it."
+        return 0
+    fi
+    warn "  No docker-compose.yml in $S_ROOT on $S_HOST (or unreachable / auth failed)."
+    return 1
+}
+
 servers_add() {
     servers_ensure_file
     local name host user port key dest
@@ -4167,6 +4196,10 @@ servers_add() {
     read -rp "Image transport for releases — registry | bundle [registry]: " transport
     transport=$(echo "$transport" | tr -d ', ' | tr '[:upper:]' '[:lower:]')
     [[ "$transport" == "bundle" ]] || transport="registry"
+    local _csv="$name,$host,$user,$port,$key,$dest,$transport"
+    if ! server_verify_root "$_csv"; then
+        confirm "Save this server anyway?" || { info "Not saved."; return 1; }
+    fi
     printf '%s,%s,%s,%s,%s,%s,%s\n' "$name" "$host" "$user" "$port" "$key" "$dest" "$transport" >> "$SERVERS_FILE"
     success "Added server '$name' ($user@$host:$port) — transport: $transport."
     [[ -z "$key" ]] && warn "No key set — you'll be asked for a password on each transfer."
@@ -4199,6 +4232,48 @@ servers_remove() {
     cp "$SERVERS_FILE" "$SERVERS_FILE.bak.$(date +%Y%m%d_%H%M%S)" 2>/dev/null
     grep -vxF "$target" "$SERVERS_FILE" > "$SERVERS_FILE.tmp" && mv "$SERVERS_FILE.tmp" "$SERVERS_FILE"
     success "Removed ${target%%,*}."
+}
+
+# Edit an existing server in place — pick one, re-prompt each field (Enter keeps
+# current), re-verify the project root, then replace the line (backup kept).
+servers_edit() {
+    servers_ensure_file
+    local lines=() l
+    while IFS= read -r l; do [[ -n "$l" && "$l" != \#* ]] && lines+=("$l"); done < <(grep -vE '^\s*(#|$)' "$SERVERS_FILE")
+    [[ ${#lines[@]} -eq 0 ]] && { warn "No servers to edit."; return; }
+    echo "Select a server to edit:"; local i=1
+    for l in "${lines[@]}"; do echo "  $i. ${l%%,*}"; i=$((i + 1)); done
+    local n; read -rp "Enter number: " n
+    [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#lines[@]} )) || { error "Invalid selection."; return 1; }
+    local old="${lines[$((n - 1))]}"
+    local cn ch cu cp ck cr ct; IFS=',' read -r cn ch cu cp ck cr ct <<< "$old"; ct="${ct:-registry}"
+
+    echo "Editing '$cn' — press Enter to keep the current value."
+    local name host user port key dest transport
+    read -rp "Name [$cn]: " name; name=$(echo "${name:-$cn}" | tr -d ',' | xargs)
+    read -rp "Host [$ch]: " host; host=$(echo "${host:-$ch}" | tr -d ', ')
+    read -rp "SSH user [$cu]: " user; user=$(echo "${user:-$cu}" | tr -d ', ')
+    read -rp "SSH port [$cp]: " port; port=$(echo "$port" | tr -cd '0-9'); port="${port:-$cp}"
+    read -rp "Path to .pem key [${ck:-none}]: " key; key=$(echo "${key:-$ck}" | xargs)
+    if [[ -n "$key" ]]; then
+        command -v cygpath >/dev/null 2>&1 && key=$(cygpath -u "$key" 2>/dev/null || echo "$key")
+        [[ -f "$key" ]] || warn "Key file not found: $key (saved anyway)."
+    fi
+    read -rp "Remote PROJECT ROOT [$cr]: " dest; dest=$(echo "${dest:-$cr}" | tr -d ',' | xargs)
+    read -rp "Transport registry|bundle [$ct]: " transport
+    transport=$(echo "$transport" | tr -d ', ' | tr '[:upper:]' '[:lower:]'); transport="${transport:-$ct}"
+    [[ "$transport" == "bundle" ]] || transport="registry"
+
+    local new="$name,$host,$user,$port,$key,$dest,$transport"
+    if [[ "$new" == "$old" ]]; then info "No changes."; return; fi
+    server_verify_root "$new" || true       # informational; path may be set up later
+    confirm "Save changes to '$name' (transport: $transport)?" || { info "Aborted."; return; }
+    cp "$SERVERS_FILE" "$SERVERS_FILE.bak.$(date +%Y%m%d_%H%M%S)" 2>/dev/null
+    local tmp; tmp=$(mktemp)
+    while IFS= read -r l; do [[ "$l" == "$old" ]] && echo "$new" || echo "$l"; done < "$SERVERS_FILE" > "$tmp"
+    mv "$tmp" "$SERVERS_FILE"
+    success "Updated '$name'. Re-run Release/Env for this tier to apply the new settings."
+    audit "SERVER-EDIT" "name=$name host=$host root=$dest transport=$transport"
 }
 
 # Non-interactive scp of one local file/dir to a KNOWN server (no pick_servers).
@@ -4481,16 +4556,18 @@ menu_servers() {
         echo "Saved SSH targets for transfers. Only the .pem key PATH is stored;"
         echo "passwords are never saved (asked each time when no key is set)."
         echo "--------------------------------------------------------"
-        echo "1. Add Server (guided)"
+        echo "1. Add Server (guided)      verifies docker-compose.yml on the host"
         echo "2. List Servers"
-        echo "3. Remove Server"
+        echo "3. Edit Server              change path / transport / host (re-verifies)"
+        echo "4. Remove Server"
         echo "0. Back"
         echo ""
         read -rp "Select Option : " OPT
         case $OPT in
             1) servers_add ;;
             2) servers_list ;;
-            3) servers_remove ;;
+            3) servers_edit ;;
+            4) servers_remove ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
