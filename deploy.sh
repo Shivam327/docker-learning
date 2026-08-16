@@ -1232,20 +1232,29 @@ registry_login() {
     return 0
 }
 
+# Emit KEY='value' with the value SINGLE-quoted so sourcing the config never
+# expands $, backticks, $( ), spaces, etc. (double-quoting did — a $ in a password
+# broke startup and could even execute code). Only a literal ' needs escaping:
+# close-quote, escaped-quote, reopen  ->  '\''
+_conf_kv() {   # $1=key  $2=value
+    local v="${2//\'/\'\\\'\'}"
+    printf "%s='%s'\n" "$1" "$v"
+}
+
 save_all_registry_config() {
     {
-        [[ -n "${DOCKER_USERNAME:-}" ]]   && echo "DOCKER_USERNAME=\"$DOCKER_USERNAME\""
-        [[ -n "${DOCKER_PASSWORD:-}" ]]   && echo "DOCKER_PASSWORD=\"$DOCKER_PASSWORD\""
-        [[ -n "${REGISTRY_URL:-}" ]]      && echo "REGISTRY_URL=\"$REGISTRY_URL\""
-        [[ -n "${REGISTRY_USERNAME:-}" ]] && echo "REGISTRY_USERNAME=\"$REGISTRY_USERNAME\""
-        [[ -n "${REGISTRY_PASSWORD:-}" ]] && echo "REGISTRY_PASSWORD=\"$REGISTRY_PASSWORD\""
-        [[ -n "${PUSH_TARGET:-}" ]]       && echo "PUSH_TARGET=\"$PUSH_TARGET\""
-        [[ -n "${NETWORK_MODE:-}" ]]      && echo "NETWORK_MODE=\"$NETWORK_MODE\""
-        [[ -n "${ENVIRONMENT:-}" ]]       && echo "DEPLOY_ENV=\"$ENVIRONMENT\""
-        [[ -n "${COMPOSE_FILE_OPEN:-}" ]]    && echo "COMPOSE_FILE_OPEN=\"$COMPOSE_FILE_OPEN\""
-        [[ -n "${COMPOSE_FILE_PRIVATE:-}" ]] && echo "COMPOSE_FILE_PRIVATE=\"$COMPOSE_FILE_PRIVATE\""
+        [[ -n "${DOCKER_USERNAME:-}" ]]      && _conf_kv DOCKER_USERNAME   "$DOCKER_USERNAME"
+        [[ -n "${DOCKER_PASSWORD:-}" ]]      && _conf_kv DOCKER_PASSWORD   "$DOCKER_PASSWORD"
+        [[ -n "${REGISTRY_URL:-}" ]]         && _conf_kv REGISTRY_URL      "$REGISTRY_URL"
+        [[ -n "${REGISTRY_USERNAME:-}" ]]    && _conf_kv REGISTRY_USERNAME "$REGISTRY_USERNAME"
+        [[ -n "${REGISTRY_PASSWORD:-}" ]]    && _conf_kv REGISTRY_PASSWORD "$REGISTRY_PASSWORD"
+        [[ -n "${PUSH_TARGET:-}" ]]          && _conf_kv PUSH_TARGET       "$PUSH_TARGET"
+        [[ -n "${NETWORK_MODE:-}" ]]         && _conf_kv NETWORK_MODE      "$NETWORK_MODE"
+        [[ -n "${ENVIRONMENT:-}" ]]          && _conf_kv DEPLOY_ENV        "$ENVIRONMENT"
+        [[ -n "${COMPOSE_FILE_OPEN:-}" ]]    && _conf_kv COMPOSE_FILE_OPEN    "$COMPOSE_FILE_OPEN"
+        [[ -n "${COMPOSE_FILE_PRIVATE:-}" ]] && _conf_kv COMPOSE_FILE_PRIVATE "$COMPOSE_FILE_PRIVATE"
     } > "$CREDENTIALS_FILE"
-    chmod 600 "$CREDENTIALS_FILE"
+    chmod 600 "$CREDENTIALS_FILE" 2>/dev/null
     success "Saved to $CREDENTIALS_FILE (mode 600)."
 }
 
