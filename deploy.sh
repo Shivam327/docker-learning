@@ -4151,9 +4151,23 @@ orch_env_sync() {
             success "  Nothing to change on $S_NAME."; rm -f "$tc" "$te"; continue
         fi
 
+        # Explicit choice — never silently overwrite. If there are differing values
+        # the user picks: add-only (safe) vs add + override.
         local do_conflicts=0
-        [[ ${#conflicts[@]} -gt 0 ]] && { confirm "  Overwrite ${#conflicts[@]} differing value(s) on $S_NAME?" && do_conflicts=1; }
-        confirm "  Apply to $S_NAME's .env?" || { info "  Skipped $S_NAME."; rm -f "$tc" "$te"; continue; }
+        if [[ ${#conflicts[@]} -gt 0 ]]; then
+            echo "  How should I apply to $S_NAME's .env?"
+            echo "    1. Add the ${#adds[@]} MISSING key(s) only — keep existing values as-is"
+            echo "    2. Add missing + OVERRIDE the ${#conflicts[@]} differing value(s) with UAT's"
+            echo "    0. Skip this tier"
+            local ch; read -rp "  Choose [1/2/0]: " ch
+            case "$ch" in
+                1) do_conflicts=0 ;;
+                2) do_conflicts=1 ;;
+                *) info "  Skipped $S_NAME."; rm -f "$tc" "$te"; continue ;;
+            esac
+        else
+            confirm "  Add the ${#adds[@]} missing key(s) to $S_NAME's .env?" || { info "  Skipped $S_NAME."; rm -f "$tc" "$te"; continue; }
+        fi
 
         local merged; merged=$(mktemp); cp "$te" "$merged"
         for k in "${adds[@]}"; do printf '%s=%s\n' "$k" "$(_env_val "$k" "$ENV_FILE")" >> "$merged"; done
@@ -4725,6 +4739,133 @@ menu_transfer() {
     done
 }
 
+# Dump a compose file as "svc<TAB>env|vol<TAB>item" lines (env KEYS + volume
+# mounts per service). Heuristic text parse of the known 2/4/6-space layout.
+_compose_dump() {
+    awk '
+      /^  [A-Za-z0-9_.-]+:[ \t]*$/ { cur=$1; sub(/:.*/,"",cur); sect=""; next }
+      /^[A-Za-z]/                  { cur=""; sect="" }
+      cur=="" { next }
+      /^    environment:[ \t]*$/ { sect="env"; next }
+      /^    volumes:[ \t]*$/     { sect="vol"; next }
+      /^    [A-Za-z]/            { sect="" }
+      sect=="env" && /^      [A-Za-z_][A-Za-z0-9_]*:/ { k=$1; sub(/:.*/,"",k); print cur"\tenv\t"k; next }
+      sect=="env" && /^      - /                      { k=$2; sub(/=.*/,"",k); print cur"\tenv\t"k; next }
+      sect=="vol" && /^      - /                      { l=$0; sub(/^      - /,"",l); sub(/[ \t]+$/,"",l); print cur"\tvol\t"l; next }
+    ' "$1"
+}
+
+# Dry-run: for the services a tier runs, show env keys + volume mounts that exist
+# in the UAT master compose but are MISSING in the tier's compose (and vice versa).
+orch_compose_drift() {
+    require_project
+    local servers; servers=$(pick_servers) || return 1
+    local csv
+    while IFS= read -r csv; do
+        [[ -z "$csv" ]] && continue
+        parse_server "$csv"
+        echo ""; info "== Compose drift: UAT vs $S_NAME =="
+        local tf; tf=$(mktemp)
+        remote_capture "$csv" "cat '$S_ROOT/docker-compose.yml'" > "$tf"
+        [[ -s "$tf" ]] || { error "  Cannot read $S_ROOT/docker-compose.yml on $S_NAME."; rm -f "$tf"; continue; }
+        local tsvcs; tsvcs=$(grep -E '^  [A-Za-z0-9_.-]+:[[:space:]]*$' "$tf" | sed 's/[: ]//g' | sort -u)
+        [[ -z "$tsvcs" ]] && { warn "  No services parsed from tier compose."; rm -f "$tf"; continue; }
+        local pat; pat=$(echo "$tsvcs" | paste -sd'|' -)
+        local ud td; ud=$(mktemp); td=$(mktemp)
+        _compose_dump "$COMPOSE_FILE" | grep -E "^($pat)$(printf '\t')" | sort -u > "$ud"
+        _compose_dump "$tf" | sort -u > "$td"
+        echo "  Services compared: $(echo "$tsvcs" | tr '\n' ' ')"
+        echo "  --- in UAT, MISSING in $S_NAME (svc / kind / item) ---"
+        comm -23 "$ud" "$td" | sed 's/\t/  /g; s/^/    - /' | _or_none
+        echo "  --- in $S_NAME, not in UAT (informational) ---"
+        comm -13 "$ud" "$td" | sed 's/\t/  /g; s/^/    + /' | _or_none
+        rm -f "$tf" "$ud" "$td"
+    done <<< "$servers"
+    echo ""
+    info "Heuristic compare (env keys + volume mounts). For .env VALUES use Propagate Env."
+    info "Compose STRUCTURE isn't auto-merged — edit the tier compose (Manage Tiers shows its path) or scp an updated file."
+}
+
+# scp a local file/dir to an explicit remote directory (preserving the item),
+# creating the parent on the far side first. $1=csv $2=localpath $3=remote_parent_dir
+_scp_to() {
+    parse_server "$1"
+    local o=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -r)
+    [[ -n "$S_KEY" ]]  && o+=(-i "$S_KEY")
+    [[ -n "$S_PORT" ]] && o+=(-P "$S_PORT")
+    remote_exec "$1" "mkdir -p '$3'" >/dev/null 2>&1
+    scp "${o[@]}" "$2" "${S_USER}@${S_HOST}:$3/"
+}
+
+# Sync the compose's BIND-MOUNT host folders (the ./... paths — certs, vendor
+# JARs, nginx templates, postgres configs, etc.) from UAT to a tier. These live on
+# disk next to the compose and are easy to forget on a new tier. Shows a table
+# (present on UAT / present on tier), then copies the ones MISSING on the tier.
+orch_sync_files() {
+    require_project
+    local servers; servers=$(pick_servers) || return 1
+    local csv
+    while IFS= read -r csv; do
+        [[ -z "$csv" ]] && continue
+        parse_server "$csv"
+        echo ""; info "== Bind-mount folders: UAT vs $S_NAME =="
+        # Prefer the TIER's own compose for the list of mounts it needs; fall back
+        # to UAT's compose if the tier's isn't readable.
+        local tf; tf=$(mktemp); remote_capture "$csv" "cat '$S_ROOT/docker-compose.yml'" > "$tf"
+        local srcfile="$COMPOSE_FILE"
+        [[ -s "$tf" ]] && srcfile="$tf" || warn "  Tier compose unreadable — using UAT compose for the mount list."
+        local srcs=() s
+        while IFS= read -r s; do [[ -n "$s" ]] && srcs+=("$s"); done \
+            < <(grep -oE '^[[:space:]]*-[[:space:]]+\./[^:]+:' "$srcfile" | sed -E 's/^[[:space:]]*-[[:space:]]+//; s/:$//' | sort -u)
+        rm -f "$tf"
+        [[ ${#srcs[@]} -eq 0 ]] && { info "  No relative bind-mount folders (./...) referenced."; continue; }
+
+        local to_copy=() present_both=() all_local=() rel lstat rstat
+        printf "  %-42s %-7s %-7s\n" "PATH (relative to project root)" "ON UAT" "ON TIER"
+        echo "  --------------------------------------------------------------"
+        for s in "${srcs[@]}"; do
+            rel="${s#./}"
+            [[ -e "$PROJECT_DIR/$rel" ]] && lstat="yes" || lstat="NO"
+            remote_exec "$csv" "test -e '$S_ROOT/$rel'" >/dev/null 2>&1 && rstat="yes" || rstat="NO"
+            printf "  %-42s %-7s %-7s\n" "$rel" "$lstat" "$rstat"
+            [[ "$lstat" == "yes" ]] && all_local+=("$rel")
+            [[ "$lstat" == "yes" && "$rstat" == "NO"  ]] && to_copy+=("$rel")
+            [[ "$lstat" == "yes" && "$rstat" == "yes" ]] && present_both+=("$rel")
+        done
+        echo "  → ${#to_copy[@]} missing on $S_NAME, ${#present_both[@]} already present."
+        [[ ${#all_local[@]} -eq 0 ]] && { warn "  Nothing on UAT to copy."; continue; }
+
+        # Explicit choice — never silently overwrite existing tier files.
+        local targets=()
+        echo "  What should I copy to $S_NAME?"
+        echo "    1. MISSING only (${#to_copy[@]}) — recommended, won't touch existing files"
+        echo "    2. FORCE re-copy ALL (${#all_local[@]}) — OVERWRITES the ${#present_both[@]} existing folder(s) (updates changed certs/configs)"
+        echo "    0. Skip this tier"
+        local ch; read -rp "  Choose [1/2/0]: " ch
+        case "$ch" in
+            1) targets=("${to_copy[@]}") ;;
+            2) confirm "  FORCE will OVERWRITE ${#present_both[@]} existing folder(s) on $S_NAME (certs/configs). Sure?" \
+                   && targets=("${all_local[@]}") || { info "  Skipped $S_NAME."; continue; } ;;
+            *) info "  Skipped $S_NAME (dry-run only)."; continue ;;
+        esac
+        [[ ${#targets[@]} -eq 0 ]] && { success "  Nothing to copy for $S_NAME."; continue; }
+
+        open_run_log "sync-files"
+        local ok=0 parent
+        for rel in "${targets[@]}"; do
+            parent=$(dirname "$S_ROOT/$rel")
+            logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ copying $rel ..."
+            if _scp_to "$csv" "$PROJECT_DIR/$rel" "$parent"; then ok=$((ok + 1)); else error "    failed: $rel"; fi
+        done
+        logboth "  [$(date '+%H:%M:%S')] $S_NAME: copied $ok/${#targets[@]} folder(s)$([[ "$ch" == 2 ]] && echo ' (force)')."
+        audit "SYNC-FILES" "tier=$S_NAME copied=$ok/${#targets[@]} mode=$([[ "$ch" == 2 ]] && echo force || echo missing-only)"
+        RUN_LOG=""
+    done <<< "$servers"
+    echo ""
+    info "Option 1 copies MISSING only (safe); option 2 FORCE-overwrites existing folders (updated certs/configs)."
+    info "Absolute host paths (e.g. /etc/localtime) and named volumes are ignored — only ./... folders."
+}
+
 # --- Release Orchestration (UAT control node -> prod tiers) ---
 menu_orchestrate() {
     while true; do
@@ -4739,16 +4880,19 @@ menu_orchestrate() {
         echo " TIERS"
         echo "1. Manage Tiers                 add / list / remove (servers + transport)"
         echo "2. Tier Readiness Check         ssh · project root · compose/.env · docker"
-        echo " ENV"
-        echo "3. Env Diff vs Tier(s)          dry-run: what would change (needed keys)"
+        echo " ENV & COMPOSE"
+        echo "3. Env Diff vs Tier(s)          dry-run: .env value diff (needed keys)"
         echo "4. Propagate Env to Tier(s)     push needed keys (preview + confirm, backup)"
+        echo "5. Compose Drift vs Tier(s)     dry-run: env keys + volumes in UAT not in tier"
         echo " RELEASE"
-        echo "5. Tier Image Plan (preflight)  what would ship + local presence (bundle)"
-        echo "6. Release to Tier(s)           pick one/some"
-        echo "7. Release to ALL               ordered: db → client → admin"
+        echo "6. Tier Image Plan (preflight)  what would ship + local presence (bundle)"
+        echo "7. Release to Tier(s)           pick one/some"
+        echo "8. Release to ALL               ordered: db → client → admin"
+        echo " DATA"
+        echo "9. Sync Config/Cert Folders     copy bind-mount ./folders you might miss (UAT → tier)"
         echo " OBSERVE  (read-only)"
-        echo "8. Remote Status                docker compose ps"
-        echo "9. Remote Logs (tail)           last N lines from a tier"
+        echo "10. Remote Status               docker compose ps"
+        echo "11. Remote Logs (tail)          last N lines from a tier"
         echo "0. Back to Main Menu"
         echo ""
         read -rp "Select Option : " OPT
@@ -4757,11 +4901,13 @@ menu_orchestrate() {
             2) orch_tier_check ;;
             3) orch_env_sync dryrun ;;
             4) orch_env_sync apply ;;
-            5) orch_image_plan ;;
-            6) orch_release ;;
-            7) orch_release_all ;;
-            8) orch_remote_status ;;
-            9) orch_remote_logs ;;
+            5) orch_compose_drift ;;
+            6) orch_image_plan ;;
+            7) orch_release ;;
+            8) orch_release_all ;;
+            9) orch_sync_files ;;
+            10) orch_remote_status ;;
+            11) orch_remote_logs ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
