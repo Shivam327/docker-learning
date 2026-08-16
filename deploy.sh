@@ -4378,40 +4378,60 @@ orch_release() {
     local servers; servers=$(pick_servers) || return 1
     get_version_for_deploy || return 1
     local ver="$VERSION" csv
+    open_run_log "release"      # persist the whole run to deploy.log; logboth -> screen + log
     while IFS= read -r csv; do
         [[ -z "$csv" ]] && continue
         parse_server "$csv"
-        echo ""; info "== Release to $S_NAME  (transport: $S_TRANSPORT, tag: $ver) =="
-        confirm "  Proceed with $S_NAME?" || { info "  Skipped $S_NAME."; continue; }
+        echo ""; logboth "════ Release to $S_NAME ($S_HOST) — transport: $S_TRANSPORT, tag: $ver ════"
+        confirm "  Proceed with $S_NAME?" || { logboth "  [$(date '+%H:%M:%S')] $S_NAME: skipped by user."; continue; }
 
+        # --- Stage image onto the tier ---
         if [[ "$S_TRANSPORT" == "bundle" ]]; then
-            info "  Resolving the images $S_NAME needs (tag $ver)..."
+            logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ resolving images needed (tag $ver)..."
             tier_image_plan "$csv" "$ver" || { error "  Skipping $S_NAME."; continue; }
             if [[ ${#TIER_PRESENT_REFS[@]} -eq 0 ]]; then
                 error "  No shippable images present locally on UAT — build/pull them here, then retry. Skipping $S_NAME."; continue
             fi
-            confirm "  Build a bundle of the ${#TIER_PRESENT_REFS[@]} present image(s) and ship to $S_NAME?" || { info "  Skipped $S_NAME."; continue; }
+            confirm "  Build a bundle of the ${#TIER_PRESENT_REFS[@]} present image(s) and ship to $S_NAME?" || { logboth "  $S_NAME: skipped."; continue; }
             local bf; bf=$(_bundle_from_refs "${TIER_PRESENT_REFS[@]}") || { error "  Bundle build failed — skipping $S_NAME."; continue; }
-            info "  Shipping $(basename "$bf") to $S_NAME ..."
+            logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ shipping $(basename "$bf") (SFTP)..."
             transfer_send_to "$csv" "$bf" bundle || { error "  Transfer failed — skipping $S_NAME."; continue; }
-            info "  Loading bundle on $S_NAME ..."
+            logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ loading bundle on the tier (docker load)..."
             remote_exec "$csv" "cd '$S_ROOT' && b=\$(ls -t .deploy-data/images/bundles/*.tar.gz 2>/dev/null | head -n1); [ -z \"\$b\" ] && { echo 'no bundle found on tier'; exit 1; }; tmp=\$(mktemp -d); tar -xzf \"\$b\" -C \"\$tmp\"; find \"\$tmp\" -name '*.tar.gz' -exec sh -c 'gunzip -c \"\$1\" | docker load' _ {} \\; ; rm -rf \"\$tmp\"" \
                 || { error "  Remote load failed — skipping $S_NAME."; continue; }
         fi
 
-        local script="set -e; cd '$S_ROOT'; export REGISTRY_URL='${REGISTRY_URL:-}' TAG='$ver'; "
-        [[ "$S_TRANSPORT" == "registry" ]] && script+="echo '[pull]'; docker compose --env-file .env pull || echo 'pull failed — using local images'; "
-        script+="if docker compose --env-file .env config --services | grep -qx flyway; then echo '[flyway] migrate'; docker compose --env-file .env run --rm flyway migrate; fi; "
-        script+="echo '[up]'; docker compose --env-file .env up -d --force-recreate --remove-orphans"
-        if remote_exec "$csv" "$script"; then
+        # Common prefix for each remote phase (cd + env for ${REGISTRY_URL}/${TAG})
+        local pref="cd '$S_ROOT' && export REGISTRY_URL='${REGISTRY_URL:-}' TAG='$ver';"
+
+        # --- Phase 1: pull (registry tiers only; non-fatal) ---
+        if [[ "$S_TRANSPORT" == "registry" ]]; then
+            logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ pulling images from registry (can take a few min — live output below)..."
+            remote_exec "$csv" "$pref docker compose --env-file .env pull" \
+                || logboth "  [$(date '+%H:%M:%S')] $S_NAME   pull failed/unreachable — continuing with local images."
+        fi
+
+        # --- Phase 2: migrate (fail-fast; skips recreate on a bad migration) ---
+        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ running migrations (flyway if present)..."
+        if ! remote_exec "$csv" "$pref if docker compose --env-file .env config --services | grep -qx flyway; then docker compose --env-file .env run --rm flyway migrate; else echo '(no flyway service — nothing to migrate)'; fi"; then
+            error "  [$S_NAME] migration FAILED — NOT recreating containers. Skipping $S_NAME."
+            audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=migrate-fail"
+            continue
+        fi
+
+        # --- Phase 3: recreate ---
+        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ recreating containers (up -d --force-recreate)..."
+        if remote_exec "$csv" "$pref docker compose --env-file .env up -d --force-recreate --remove-orphans"; then
+            logboth "  [$(date '+%H:%M:%S')] $S_NAME ✓ released (tag: $ver)."
             record_deployed_version "$ver" "release->$S_NAME($S_TRANSPORT)"
-            success "  Released to $S_NAME (tag: $ver)."
             audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=ok"
         else
-            error "  Release to $S_NAME FAILED (see remote output above)."
-            audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=fail"
+            error "  [$S_NAME] recreate FAILED (see remote output above)."
+            audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=up-fail"
         fi
     done <<< "$servers"
+    echo ""; logboth "Release run complete. Full log: $RUN_LOG"
+    RUN_LOG=""
 }
 
 # Read-only: docker compose ps on selected tier(s).
