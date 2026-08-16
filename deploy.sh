@@ -16,7 +16,31 @@ CREDENTIALS_FILE="$HOME/.deploy-utility.conf"
 
 mkdir -p "$IMAGE_DIR" "$LOG_DIR" "$BACKUP_DIR"
 
-[[ -f "$CREDENTIALS_FILE" ]] && source "$CREDENTIALS_FILE"
+# Load the saved config WITHOUT `source`ing it. Sourcing expands the file as bash,
+# so a $ in a stored password (e.g. ...$july1568...) either expands to garbage or,
+# under `set -u`, aborts with "unbound variable". Parsing KEY=VALUE literally reads
+# every value exactly as stored (no expansion, no code execution) and transparently
+# handles BOTH the old double-quoted files and the new single-quoted ('\'' escaped) ones.
+_load_conf() {
+    [[ -f "$CREDENTIALS_FILE" ]] || return 0
+    local line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"                                   # tolerate CRLF
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        [[ "$line" != *=* ]] && continue
+        key="${line%%=*}"; key="${key//[[:space:]]/}"
+        [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue  # ignore junk keys
+        val="${line#*=}"
+        if [[ "$val" == \'*\' ]]; then                        # single-quoted (new, safe) format
+            val="${val#\'}"; val="${val%\'}"
+            val="${val//\'\\\'\'/\'}"                          # unescape '\'' -> '
+        elif [[ "$val" == \"*\" ]]; then                      # old double-quoted format -> take literally
+            val="${val#\"}"; val="${val%\"}"
+        fi
+        printf -v "$key" '%s' "$val"                          # assign, no eval
+    done < "$CREDENTIALS_FILE"
+}
+_load_conf
 
 for arg in "$@"; do
     case "$arg" in
@@ -4372,65 +4396,123 @@ orch_image_plan() {
 # (see tier_image_plan) + ship + remote `docker load`. Both then run the
 # update_stack sequence REMOTELY (pull/load -> migrate-if-flyway -> force-recreate)
 # with `set -e` so a bad migration aborts before containers are recreated.
+# Release one tier. $1=server csv, $2=version tag, $3=assume_yes (skip the
+# per-tier Proceed confirm when releasing all). Returns: 0 ok · 1 failed · 2 skipped.
+_release_one_tier() {
+    local csv="$1" ver="$2" assume="${3:-}"
+    parse_server "$csv"
+    echo ""; logboth "════ Release to $S_NAME ($S_HOST) — transport: $S_TRANSPORT, tag: $ver ════"
+    if [[ "$assume" != "yes" ]]; then
+        confirm "  Proceed with $S_NAME?" || { logboth "  [$(date '+%H:%M:%S')] $S_NAME: skipped by user."; return 2; }
+    fi
+
+    # --- Stage image onto the tier ---
+    if [[ "$S_TRANSPORT" == "bundle" ]]; then
+        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ resolving images needed (tag $ver)..."
+        tier_image_plan "$csv" "$ver" || { error "  $S_NAME: cannot read tier compose."; return 1; }
+        if [[ ${#TIER_PRESENT_REFS[@]} -eq 0 ]]; then
+            error "  $S_NAME: no shippable images present locally on UAT — build/pull them here, then retry."; return 1
+        fi
+        if [[ "$assume" != "yes" ]]; then
+            confirm "  Build a bundle of the ${#TIER_PRESENT_REFS[@]} present image(s) and ship to $S_NAME?" || { logboth "  $S_NAME: skipped."; return 2; }
+        fi
+        local bf; bf=$(_bundle_from_refs "${TIER_PRESENT_REFS[@]}") || { error "  $S_NAME: bundle build failed."; return 1; }
+        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ shipping $(basename "$bf") (SFTP)..."
+        transfer_send_to "$csv" "$bf" bundle || { error "  $S_NAME: transfer failed."; return 1; }
+        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ loading bundle on the tier (docker load)..."
+        remote_exec "$csv" "cd '$S_ROOT' && b=\$(ls -t .deploy-data/images/bundles/*.tar.gz 2>/dev/null | head -n1); [ -z \"\$b\" ] && { echo 'no bundle found on tier'; exit 1; }; tmp=\$(mktemp -d); tar -xzf \"\$b\" -C \"\$tmp\"; find \"\$tmp\" -name '*.tar.gz' -exec sh -c 'gunzip -c \"\$1\" | docker load' _ {} \\; ; rm -rf \"\$tmp\"" \
+            || { error "  $S_NAME: remote load failed."; return 1; }
+    fi
+
+    # Common prefix for each remote phase (cd + env for ${REGISTRY_URL}/${TAG})
+    local pref="cd '$S_ROOT' && export REGISTRY_URL='${REGISTRY_URL:-}' TAG='$ver';"
+
+    # --- Phase 1: pull (registry tiers only; non-fatal) ---
+    if [[ "$S_TRANSPORT" == "registry" ]]; then
+        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ pulling images from registry (can take a few min — live output below)..."
+        remote_exec "$csv" "$pref docker compose --env-file .env pull" \
+            || logboth "  [$(date '+%H:%M:%S')] $S_NAME   pull failed/unreachable — continuing with local images."
+    fi
+
+    # --- Phase 2: migrate (fail-fast; skips recreate on a bad migration) ---
+    logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ running migrations (flyway if present)..."
+    if ! remote_exec "$csv" "$pref if docker compose --env-file .env config --services | grep -qx flyway; then docker compose --env-file .env run --rm flyway migrate; else echo '(no flyway service — nothing to migrate)'; fi"; then
+        error "  [$S_NAME] migration FAILED — NOT recreating containers."
+        audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=migrate-fail"
+        return 1
+    fi
+
+    # --- Phase 3: recreate ---
+    logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ recreating containers (up -d --force-recreate)..."
+    if remote_exec "$csv" "$pref docker compose --env-file .env up -d --force-recreate --remove-orphans"; then
+        logboth "  [$(date '+%H:%M:%S')] $S_NAME ✓ released (tag: $ver)."
+        record_deployed_version "$ver" "release->$S_NAME($S_TRANSPORT)"
+        audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=ok"
+        return 0
+    fi
+    error "  [$S_NAME] recreate FAILED (see remote output above)."
+    audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=up-fail"
+    return 1
+}
+
 orch_release() {
     require_project
     [[ -z "${REGISTRY_URL:-}" ]] && warn "REGISTRY_URL not set — registry-transport tiers can't resolve \${REGISTRY_URL}/... images."
     local servers; servers=$(pick_servers) || return 1
     get_version_for_deploy || return 1
     local ver="$VERSION" csv
-    open_run_log "release"      # persist the whole run to deploy.log; logboth -> screen + log
+    open_run_log "release"
     while IFS= read -r csv; do
         [[ -z "$csv" ]] && continue
-        parse_server "$csv"
-        echo ""; logboth "════ Release to $S_NAME ($S_HOST) — transport: $S_TRANSPORT, tag: $ver ════"
-        confirm "  Proceed with $S_NAME?" || { logboth "  [$(date '+%H:%M:%S')] $S_NAME: skipped by user."; continue; }
-
-        # --- Stage image onto the tier ---
-        if [[ "$S_TRANSPORT" == "bundle" ]]; then
-            logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ resolving images needed (tag $ver)..."
-            tier_image_plan "$csv" "$ver" || { error "  Skipping $S_NAME."; continue; }
-            if [[ ${#TIER_PRESENT_REFS[@]} -eq 0 ]]; then
-                error "  No shippable images present locally on UAT — build/pull them here, then retry. Skipping $S_NAME."; continue
-            fi
-            confirm "  Build a bundle of the ${#TIER_PRESENT_REFS[@]} present image(s) and ship to $S_NAME?" || { logboth "  $S_NAME: skipped."; continue; }
-            local bf; bf=$(_bundle_from_refs "${TIER_PRESENT_REFS[@]}") || { error "  Bundle build failed — skipping $S_NAME."; continue; }
-            logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ shipping $(basename "$bf") (SFTP)..."
-            transfer_send_to "$csv" "$bf" bundle || { error "  Transfer failed — skipping $S_NAME."; continue; }
-            logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ loading bundle on the tier (docker load)..."
-            remote_exec "$csv" "cd '$S_ROOT' && b=\$(ls -t .deploy-data/images/bundles/*.tar.gz 2>/dev/null | head -n1); [ -z \"\$b\" ] && { echo 'no bundle found on tier'; exit 1; }; tmp=\$(mktemp -d); tar -xzf \"\$b\" -C \"\$tmp\"; find \"\$tmp\" -name '*.tar.gz' -exec sh -c 'gunzip -c \"\$1\" | docker load' _ {} \\; ; rm -rf \"\$tmp\"" \
-                || { error "  Remote load failed — skipping $S_NAME."; continue; }
-        fi
-
-        # Common prefix for each remote phase (cd + env for ${REGISTRY_URL}/${TAG})
-        local pref="cd '$S_ROOT' && export REGISTRY_URL='${REGISTRY_URL:-}' TAG='$ver';"
-
-        # --- Phase 1: pull (registry tiers only; non-fatal) ---
-        if [[ "$S_TRANSPORT" == "registry" ]]; then
-            logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ pulling images from registry (can take a few min — live output below)..."
-            remote_exec "$csv" "$pref docker compose --env-file .env pull" \
-                || logboth "  [$(date '+%H:%M:%S')] $S_NAME   pull failed/unreachable — continuing with local images."
-        fi
-
-        # --- Phase 2: migrate (fail-fast; skips recreate on a bad migration) ---
-        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ running migrations (flyway if present)..."
-        if ! remote_exec "$csv" "$pref if docker compose --env-file .env config --services | grep -qx flyway; then docker compose --env-file .env run --rm flyway migrate; else echo '(no flyway service — nothing to migrate)'; fi"; then
-            error "  [$S_NAME] migration FAILED — NOT recreating containers. Skipping $S_NAME."
-            audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=migrate-fail"
-            continue
-        fi
-
-        # --- Phase 3: recreate ---
-        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ recreating containers (up -d --force-recreate)..."
-        if remote_exec "$csv" "$pref docker compose --env-file .env up -d --force-recreate --remove-orphans"; then
-            logboth "  [$(date '+%H:%M:%S')] $S_NAME ✓ released (tag: $ver)."
-            record_deployed_version "$ver" "release->$S_NAME($S_TRANSPORT)"
-            audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=ok"
-        else
-            error "  [$S_NAME] recreate FAILED (see remote output above)."
-            audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=up-fail"
-        fi
+        _release_one_tier "$csv" "$ver"
     done <<< "$servers"
     echo ""; logboth "Release run complete. Full log: $RUN_LOG"
+    RUN_LOG=""
+}
+
+# Release to ALL saved tiers in dependency order: db -> client -> admin -> others.
+# Stops if the DB tier fails (app tiers depend on it); for later tiers, asks
+# whether to keep going so one failing app tier doesn't silently block the rest.
+orch_release_all() {
+    require_project
+    [[ -z "${REGISTRY_URL:-}" ]] && warn "REGISTRY_URL not set — registry-transport tiers can't resolve \${REGISTRY_URL}/... images."
+    servers_ensure_file
+    local lines=() l
+    while IFS= read -r l; do [[ -n "$l" && "$l" != \#* ]] && lines+=("$l"); done < <(grep -vE '^\s*(#|$)' "$SERVERS_FILE")
+    [[ ${#lines[@]} -eq 0 ]] && { error "No tiers saved (Manage Tiers first)."; return 1; }
+
+    # Order by role matched in the tier NAME: db first, then client, then admin,
+    # then anything else (in file order).
+    local ordered=() used="," i name role
+    for role in db client admin; do
+        for i in "${!lines[@]}"; do
+            [[ ",$used," == *",$i,"* ]] && continue
+            name="${lines[$i]%%,*}"
+            printf '%s' "$name" | grep -qi "$role" && { ordered+=("${lines[$i]}"); used="$used$i,"; }
+        done
+    done
+    for i in "${!lines[@]}"; do [[ ",$used," == *",$i,"* ]] || ordered+=("${lines[$i]}"); done
+
+    echo "Release order (db → client → admin):"
+    local n=1; for l in "${ordered[@]}"; do parse_server "$l"; printf "  %d. %-16s %s\n" "$n" "$S_NAME" "$S_TRANSPORT"; n=$((n + 1)); done
+    confirm "Release to ALL ${#ordered[@]} tier(s) in this order (tag chosen next)?" || { info "Aborted."; return; }
+    get_version_for_deploy || return 1
+    local ver="$VERSION" csv rc first=1
+    open_run_log "release-all"
+    for csv in "${ordered[@]}"; do
+        parse_server "$csv"
+        local is_db=0; printf '%s' "$S_NAME" | grep -qi db && is_db=1
+        _release_one_tier "$csv" "$ver" yes; rc=$?
+        if [[ $rc -eq 1 ]]; then
+            if [[ $is_db -eq 1 ]]; then
+                error "DB tier failed — aborting the run (client/admin depend on it)."
+                logboth "Release-all ABORTED after DB failure. Full log: $RUN_LOG"; RUN_LOG=""; return 1
+            fi
+            confirm "  $S_NAME failed — continue with the remaining tier(s)?" || { logboth "Release-all stopped by user. Full log: $RUN_LOG"; RUN_LOG=""; return 1; }
+        fi
+        first=0
+    done
+    echo ""; logboth "Release-all complete. Full log: $RUN_LOG"
     RUN_LOG=""
 }
 
@@ -4662,10 +4744,11 @@ menu_orchestrate() {
         echo "4. Propagate Env to Tier(s)     push needed keys (preview + confirm, backup)"
         echo " RELEASE"
         echo "5. Tier Image Plan (preflight)  what would ship + local presence (bundle)"
-        echo "6. Release to Tier(s)           ship/pull -> migrate -> deploy (by transport)"
+        echo "6. Release to Tier(s)           pick one/some"
+        echo "7. Release to ALL               ordered: db → client → admin"
         echo " OBSERVE  (read-only)"
-        echo "7. Remote Status                docker compose ps"
-        echo "8. Remote Logs (tail)           last N lines from a tier"
+        echo "8. Remote Status                docker compose ps"
+        echo "9. Remote Logs (tail)           last N lines from a tier"
         echo "0. Back to Main Menu"
         echo ""
         read -rp "Select Option : " OPT
@@ -4676,8 +4759,9 @@ menu_orchestrate() {
             4) orch_env_sync apply ;;
             5) orch_image_plan ;;
             6) orch_release ;;
-            7) orch_remote_status ;;
-            8) orch_remote_logs ;;
+            7) orch_release_all ;;
+            8) orch_remote_status ;;
+            9) orch_remote_logs ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
