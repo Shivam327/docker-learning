@@ -4159,7 +4159,7 @@ orch_env_sync() {
             echo "    1. Add the ${#adds[@]} MISSING key(s) only — keep existing values as-is"
             echo "    2. Add missing + OVERRIDE the ${#conflicts[@]} differing value(s) with UAT's"
             echo "    0. Skip this tier"
-            local ch; read -rp "  Choose [1/2/0]: " ch
+            local ch; read -rp "  Choose [1/2/0]: " ch </dev/tty
             case "$ch" in
                 1) do_conflicts=0 ;;
                 2) do_conflicts=1 ;;
@@ -4434,8 +4434,10 @@ _release_one_tier() {
         logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ shipping $(basename "$bf") (SFTP)..."
         transfer_send_to "$csv" "$bf" bundle || { error "  $S_NAME: transfer failed."; return 1; }
         logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ loading bundle on the tier (docker load)..."
-        remote_exec "$csv" "cd '$S_ROOT' && b=\$(ls -t .deploy-data/images/bundles/*.tar.gz 2>/dev/null | head -n1); [ -z \"\$b\" ] && { echo 'no bundle found on tier'; exit 1; }; tmp=\$(mktemp -d); tar -xzf \"\$b\" -C \"\$tmp\"; find \"\$tmp\" -name '*.tar.gz' -exec sh -c 'gunzip -c \"\$1\" | docker load' _ {} \\; ; rm -rf \"\$tmp\"" \
+        remote_exec "$csv" "cd '$S_ROOT' && b=\$(ls -t .deploy-data/images/bundles/*.tar.gz 2>/dev/null | head -n1); [ -z \"\$b\" ] && { echo 'no bundle found on tier'; exit 1; }; tmp=\$(mktemp -d); tar -xzf \"\$b\" -C \"\$tmp\"; find \"\$tmp\" -name '*.tar.gz' -exec sh -c 'gunzip -c \"\$1\" | docker load' _ {} \\; ; rm -rf \"\$tmp\"; rm -f \"\$b\"" \
             || { error "  $S_NAME: remote load failed."; return 1; }
+        rm -f "$bf"      # auto-created transfer bundle no longer needed (loaded on the tier)
+        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ cleaned up transfer bundle (local + tier)."
     fi
 
     # Common prefix for each remote phase (cd + env for ${REGISTRY_URL}/${TAG})
@@ -4475,10 +4477,14 @@ orch_release() {
     local servers; servers=$(pick_servers) || return 1
     get_version_for_deploy || return 1
     local ver="$VERSION" csv
+    # ONE confirmation up front — you picked the tiers + tag, so don't re-ask per tier.
+    echo ""; echo "Release plan (tag: $ver):"
+    while IFS= read -r csv; do [[ -z "$csv" ]] && continue; parse_server "$csv"; printf "  - %-16s %s\n" "$S_NAME" "$S_TRANSPORT"; done <<< "$servers"
+    confirm "Proceed with release to the above tier(s)?" || { info "Aborted."; return; }
     open_run_log "release"
     while IFS= read -r csv; do
         [[ -z "$csv" ]] && continue
-        _release_one_tier "$csv" "$ver"
+        _release_one_tier "$csv" "$ver" yes      # assume-yes: no per-tier prompts
     done <<< "$servers"
     echo ""; logboth "Release run complete. Full log: $RUN_LOG"
     RUN_LOG=""
@@ -4705,33 +4711,33 @@ menu_transfer() {
         banner
         echo "REMOTE TRANSFER (SFTP/SCP)"
         echo "--------------------------------------------------------"
-        echo "Move bundles/backups/files between hosts over SSH — the way"
-        echo "around cross-subnet registry pulls. Uses a server's .pem key when"
-        echo "set, else asks the password each time. Send targets are multi-select."
-        echo "Bundles/backups auto-land in the remote <root>/.deploy-data/... so the"
-        echo "far side's Import/Restore find them (targets shown + confirmed first)."
+        echo "Move bundles/backups/files between hosts over SSH — same server list as"
+        echo "Release Orchestration. Uses a server's .pem key when set, else asks the"
+        echo "password. Bundles/backups auto-land in the remote <root>/.deploy-data/..."
         echo "--------------------------------------------------------"
         echo " SEND  (this host -> server)"
-        echo "1. Send a Bundle          pick a bundle + server(s)"
-        echo "2. Send a Backup          DB / MinIO / full backup + server(s)"
-        echo "3. Send Any File          enter a path + server(s)"
+        echo "1. Send a Bundle              image bundle -> remote .deploy-data/images/bundles"
+        echo "2. Send a Backup              DB / MinIO / full backup -> remote .deploy-data/backups"
+        echo "3. Sync Config/Cert Folders   certs/config/vendor -> <root>/<same path> (structured)"
+        echo "4. Send Any File              ONE-OFF file -> tier project root (flattened; not for trees)"
         echo " RECEIVE  (server -> this host)"
-        echo "4. Pull a File            from one server to a local folder"
+        echo "5. Pull a File                from one server to a local folder"
         echo " SERVERS"
-        echo "5. Manage Servers         add / list / remove (guided)"
-        echo "6. Test Connection        ssh reachability + auth"
+        echo "6. Manage Servers             add / list / edit / remove (guided)"
+        echo "7. Test Connection            ssh reachability + auth"
         echo "0. Back to Main Menu"
         echo ""
         read -rp "Select Option : " OPT
         case $OPT in
             1) local b; b=$(pick_bundle) && transfer_send "$b" bundle ;;
             2) local f; f=$(pick_backup_file '*.sql.gz minio_*/ backup_*.zip backup_*.tar.gz' 'backup') && transfer_send "$f" backup ;;
-            3) local p; read -rp "Local file/folder path to send: " p; p=$(echo "$p" | xargs)
+            3) orch_sync_files ;;   # same structured folder-sync used by Release Orchestration
+            4) local p; read -rp "Local file path to send: " p; p=$(echo "$p" | xargs)
                command -v cygpath >/dev/null 2>&1 && p=$(cygpath -u "$p" 2>/dev/null || echo "$p")
                [[ -n "$p" ]] && transfer_send "$p" file || info "Cancelled." ;;
-            4) transfer_pull ;;
-            5) menu_servers ;;
-            6) sftp_test_server ;;
+            5) transfer_pull ;;
+            6) menu_servers ;;
+            7) sftp_test_server ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -4841,7 +4847,7 @@ orch_sync_files() {
         echo "    1. MISSING only (${#to_copy[@]}) — recommended, won't touch existing files"
         echo "    2. FORCE re-copy ALL (${#all_local[@]}) — OVERWRITES the ${#present_both[@]} existing folder(s) (updates changed certs/configs)"
         echo "    0. Skip this tier"
-        local ch; read -rp "  Choose [1/2/0]: " ch
+        local ch; read -rp "  Choose [1/2/0]: " ch </dev/tty
         case "$ch" in
             1) targets=("${to_copy[@]}") ;;
             2) confirm "  FORCE will OVERWRITE ${#present_both[@]} existing folder(s) on $S_NAME (certs/configs). Sure?" \
