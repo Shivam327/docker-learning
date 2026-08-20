@@ -13,6 +13,9 @@ LOG_DIR="$HOME/docker-logs"
 BACKUP_DIR="$HOME/docker-backups"
 TARGETS_FILE="./connectivity-targets.conf"
 CREDENTIALS_FILE="$HOME/.deploy-utility.conf"
+# How many of each artifact kind (per env) to keep on disk; older ones are auto-
+# pruned after each new save. 0 disables pruning (keep everything).
+KEEP_ARTIFACTS="${KEEP_ARTIFACTS:-3}"
 
 mkdir -p "$IMAGE_DIR" "$LOG_DIR" "$BACKUP_DIR"
 
@@ -85,12 +88,63 @@ COMPOSE_FILE_OPEN="${COMPOSE_FILE_OPEN:-}"
 COMPOSE_FILE_PRIVATE="${COMPOSE_FILE_PRIVATE:-}"
 
 C_RESET="\033[0m"; C_RED="\033[31m"; C_GREEN="\033[32m"
-C_YELLOW="\033[33m"; C_BLUE="\033[34m"
+C_YELLOW="\033[33m"; C_BLUE="\033[34m"; C_DIM="\033[2m"; C_BOLD="\033[1m"; C_CYAN="\033[36m"
 
-info()    { echo -e "${C_BLUE}[INFO]${C_RESET}  $*"; }
-success() { echo -e "${C_GREEN}[ OK ]${C_RESET}  $*"; }
-warn()    { echo -e "${C_YELLOW}[WARN]${C_RESET}  $*"; }
-error()   { echo -e "${C_RED}[FAIL]${C_RESET}  $*"; }
+# ==== UI render kit — single source of truth for every menu's look ============
+# Change these / the helpers once and EVERY screen restyles. Designed for low
+# clutter: colour does the work, so we use one rule per screen (under the title),
+# dim/aligned hints that recede, and section headers instead of dashed dividers.
+UI_SEP="────────────────────────────────────────────────"   # one thin rule (title only)
+UI_LABEL_W=26                                                # label column before the dim hint
+UI_HINTS="${UI_HINTS:-on}"                                   # "off" hides all hints (ultra-clean)
+UI_BANNER_W=44                                               # inner width of the boxed banner
+
+ui_sep()   { echo -e "${C_DIM}${UI_SEP}${C_RESET}"; }
+ui_title() { echo ""; echo -e "${C_BOLD}${C_BLUE}$1${C_RESET}"; ui_sep; }
+ui_blurb() { local l; for l in "$@"; do echo -e "${C_DIM}$l${C_RESET}"; done; }
+ui_group() { echo ""; echo -e "${C_DIM}${1}${C_RESET}"; }
+ui_item()  {   # <n> "<label>" ["<hint>"]
+    local hint=""; [[ "$UI_HINTS" == "on" ]] && hint="${3:-}"
+    printf "  ${C_GREEN}%2s)${C_RESET} %-${UI_LABEL_W}s ${C_DIM}%s${C_RESET}\n" "$1" "$2" "$hint"
+}
+ui_back()  { printf "  ${C_GREEN}%2s)${C_RESET} ${C_DIM}%s${C_RESET}\n" "0" "Back"; }
+ui_ask()   { read -rp "$(echo -e "${C_BOLD}> ${C_RESET}")" OPT; }
+# =============================================================================
+
+# ==== Message kit — single source of truth for all operation output ==========
+# Tag helpers keep a fixed 6-col label + two-space gutter so every line aligns:
+#   [INFO]  ...   [ OK ]  ...   [WARN]  ...   [FAIL]  ...
+# Flow helpers (step/substep/note/kv/op_*) give multi-step operations a
+# consistent, readable shape. All of them mirror to $RUN_LOG (ANSI-stripped)
+# when a run log is open, so on-screen text and the log file match.
+# Inside command substitution (x=$(f)) call these with >&2 so stdout stays clean.
+info()    { echo -e "${C_BLUE}[INFO]${C_RESET}  $*"; _logmirror "[INFO] $*"; }
+success() { echo -e "${C_GREEN}[ OK ]${C_RESET}  $*"; _logmirror "[ OK ] $*"; }
+warn()    { echo -e "${C_YELLOW}[WARN]${C_RESET}  $*"; _logmirror "[WARN] $*"; }
+error()   { echo -e "${C_RED}[FAIL]${C_RESET}  $*"; _logmirror "[FAIL] $*"; }
+
+# Append an ANSI-stripped line to the run log (no-op if none open).
+_logmirror() { [[ -n "${RUN_LOG:-}" ]] && printf '%s %s\n' "$(date '+%H:%M:%S')" "$(printf '%s' "$*" | sed 's/\x1b\[[0-9;]*m//g')" >> "$RUN_LOG" 2>/dev/null; return 0; }
+
+step()    { echo ""; echo -e "${C_BOLD}${C_BLUE}▶ $*${C_RESET}"; _logmirror "▶ $*"; }   # phase header
+substep() { echo -e "  ${C_DIM}· $*${C_RESET}"; _logmirror "  · $*"; }                  # sub-line under a step
+note()    { echo -e "  ${C_DIM}$*${C_RESET}"; _logmirror "  $*"; }                      # dim secondary line
+kv()      { printf "  ${C_DIM}%-14s${C_RESET} %s\n" "$1" "$2"; _logmirror "  $(printf '%-14s' "$1") $2"; }  # aligned label: value
+
+# Operation framing: op_start "TITLE" opens a titled block (+run log where wanted);
+# op_done "TITLE" <rc> prints an OK/FAIL footer with elapsed seconds.
+op_start() {
+    OP_T0=$SECONDS
+    echo ""; echo -e "${C_BOLD}${C_BLUE}═══ $1 ═══${C_RESET}${C_DIM}  ($ENVIRONMENT)${C_RESET}"
+    _logmirror "═══ $1 ═══ ($ENVIRONMENT)"
+}
+op_done() {
+    local title="$1" rc="${2:-0}" el=$(( SECONDS - ${OP_T0:-SECONDS} ))
+    echo ""
+    if [[ "$rc" -eq 0 ]]; then echo -e "${C_GREEN}═══ $title done${C_RESET} ${C_DIM}(${el}s)${C_RESET}"; _logmirror "═══ $title done (${el}s)"
+    else echo -e "${C_RED}═══ $title FAILED${C_RESET} ${C_DIM}(${el}s)${C_RESET}"; _logmirror "═══ $title FAILED (${el}s)"; fi
+}
+# =============================================================================
 
 pause() { echo ""; read -rp "Press Enter to continue..."; }
 
@@ -137,7 +191,7 @@ confirm() {
     # Read from the controlling terminal explicitly: confirm() is often called
     # inside `while … done <<< "$list"` loops whose stdin is the list, not the
     # keyboard — without </dev/tty the read hits EOF and every prompt auto-answers
-    # "No" (e.g. Release Orchestration silently skipping a tier).
+    # "No" (e.g. Release Orchestration silently skipping a server).
     read -rp "$(echo -e "${C_YELLOW}${msg} [y/N]: ${C_RESET}")" REPLY </dev/tty
     [[ "$REPLY" =~ ^[Yy]$ ]]
 }
@@ -204,12 +258,27 @@ require_docker() {
 
 banner() {
     clear
-    local reg builds
-    if [[ "$NETWORK_MODE" == "private" ]]; then reg="reg ${REGISTRY_URL:-<unset>}"; else reg="Docker Hub"; fi
+    local reg builds w="$UI_BANNER_W"
+    if [[ "$NETWORK_MODE" == "private" ]]; then reg="${REGISTRY_URL:-<unset>}"; else reg="Docker Hub"; fi
     [[ "$NETWORK_MODE" == "open" ]] && builds="on" || builds="off"
-    printf '=== P9 eKYC Deploy ===  %s · %s · %s · builds:%s\n' \
-        "$ENVIRONMENT" "$NETWORK_MODE" "$reg" "$builds"
-    printf 'compose: %s | env: %s\n\n' "${COMPOSE_FILE:-<none>}" "${ENV_FILE:-<none>}"
+
+    # One boxed, aligned row helper: "label  value" padded/truncated to the box.
+    local title=" P9 eKYC DEPLOY "
+    _brow() {                                   # $1=label $2=value  [$3=label2 $4=value2]
+        local s
+        if [[ -n "${3:-}" ]]; then s=$(printf '%-8s %-11s %-6s %s' "$1" "$2" "$3" "$4")
+        else s=$(printf '%-8s %s' "$1" "$2"); fi
+        (( ${#s} > w - 2 )) && s="${s:0:w-3}…"
+        printf "${C_DIM}│${C_RESET} %-*s ${C_DIM}│${C_RESET}\n" "$((w-2))" "$s"
+    }
+    # Top rule with inlaid bold title, padded to width.
+    local bar; bar=$(printf '─%.0s' $(seq 1 $(( w - ${#title} - 1 ))))
+    printf "${C_DIM}┌─${C_RESET}${C_BOLD}${C_BLUE}%s${C_RESET}${C_DIM}%s┐${C_RESET}\n" "$title" "$bar"
+    _brow "env" "$ENVIRONMENT" "net" "$NETWORK_MODE"
+    _brow "registry" "$reg" "builds" "$builds"
+    _brow "compose" "${COMPOSE_FILE:-<none>}"
+    _brow "env-file" "${ENV_FILE:-<none>}"
+    printf "${C_DIM}└%s┘${C_RESET}\n" "$(printf '─%.0s' $(seq 1 $((w))))"
 }
 
 
@@ -782,19 +851,14 @@ connectivity_list_targets() {
 menu_connectivity() {
     while true; do
         banner
-        echo "CONNECTIVITY CHECK — targets: $TARGETS_FILE"
-        echo "--------------------------------------------------------"
-        echo "Tests DNS + TCP (+ HTTPS if a path is given) to hosts you list"
-        echo "(partner APIs, DB server, registry, etc.). Add via 2 — no manual"
-        echo "file editing needed."
-        echo "--------------------------------------------------------"
-        echo "1. Run Check"
-        echo "2. Add Target (guided)"
-        echo "3. List Targets"
-        echo "4. Edit File (manual)"
-        echo "0. Back"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "CONNECTIVITY CHECK"
+        ui_blurb "Tests DNS + TCP (+ HTTPS if a path given) to hosts you list ($TARGETS_FILE)."
+        ui_item 1 "Run check"
+        ui_item 2 "Add a target (guided)"
+        ui_item 3 "List targets"
+        ui_item 4 "Edit file (manual)"
+        ui_back
+        ui_ask
         case $OPT in
             1) connectivity_check ;;
             2) connectivity_add_target ;;
@@ -810,23 +874,18 @@ menu_connectivity() {
 menu_setup() {
     while true; do
         banner
-        echo "SETUP & DIAGNOSTICS"
-        echo "--------------------------------------------------------"
-        echo "Run before deploying, or when something isn't working."
-        echo "Option 4 sets network mode (open/private) + label — it drives the"
-        echo "registry, whether builds run, and which compose file is used."
-        echo "--------------------------------------------------------"
-        echo "1. Readiness Check (Doctor)       am I ready to deploy? — start here"
-        echo "2. Check Prerequisites            docker · compose · jq · project"
-        echo "3. Validate Compose Config        resolve compose + .env"
-        echo "4. Check SSL Certificate Expiry"
-        echo "5. Switch Network Mode / Label    now: $NETWORK_MODE / $ENVIRONMENT"
-        echo "6. Connectivity (run / add / list)  guided — no manual file edit"
-        echo "7. (Re)select Compose Project     if auto-detection guessed wrong"
-        echo "8. Configure Registry Credentials Hub · internal · push target"
-        echo "0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "SETUP & DIAGNOSTICS"
+        ui_blurb "Run before deploying, or when something's off. Item 5 sets network mode + label."
+        ui_item 1 "Readiness check (Doctor)" "am I ready to deploy? — start here"
+        ui_item 2 "Check prerequisites"      "docker · compose · jq · project"
+        ui_item 3 "Validate compose config"  "resolve compose + .env"
+        ui_item 4 "Check SSL cert expiry"
+        ui_item 5 "Switch network mode + label" "now: $NETWORK_MODE / $ENVIRONMENT"
+        ui_item 6 "Connectivity check"        "run / add / list — guided"
+        ui_item 7 "Change the compose project" "if auto-detection guessed wrong"
+        ui_item 8 "Configure registry credentials" "Hub · internal · push target"
+        ui_back
+        ui_ask
         case $OPT in
             1) doctor ;;
             2) check_prerequisites ;;
@@ -992,10 +1051,14 @@ push_services() {
     [[ ${#sel[@]} -eq 0 ]] && { error "Nothing selected."; restore_compose_context; return 1; }
     get_version
     open_run_log "push"
+    op_start "PUSH"
+    kv "tag" "$VERSION"; kv "services" "${sel[*]}"
+    step "Pushing images to registry..."
     push_built_services "${sel[@]}"
     local rc=$?
     restore_compose_context; RUN_LOG=""
-    [[ $rc -eq 0 ]] && success "Push complete (tag: $VERSION)." || error "Some pushes failed — see summary above."
+    if [[ $rc -eq 0 ]]; then success "Push complete (tag: $VERSION)"; op_done "PUSH" 0
+    else error "Some pushes failed — see summary above."; op_done "PUSH" 1; fi
 }
 
 # Prompt services (Enter = all) and bundle their images for offline transfer.
@@ -1127,13 +1190,18 @@ build_and_push() {
     local sel=(); mapfile -t sel < <(pick_services) || return 1
     [[ ${#sel[@]} -eq 0 ]] && { error "Nothing selected."; return 1; }
     open_run_log "build-push"
+    op_start "BUILD & PUSH"
+    kv "services" "${sel[*]}"
+    step "Building images..."
     build_all "${sel[@]}"
-    use_dev_compose_for_build || { RUN_LOG=""; return 1; }
+    use_dev_compose_for_build || { op_done "BUILD & PUSH" 1; RUN_LOG=""; return 1; }
+    step "Pushing images to registry..."
     push_built_services "${sel[@]}"
     local rc=$?
     restore_compose_context
-    [[ $rc -eq 0 ]] && success "Build & Push completed (tag: $VERSION)." || error "Some pushes failed — see summary above."
-    [[ -n "$RUN_LOG" ]] && info "Full log: $RUN_LOG"
+    if [[ $rc -eq 0 ]]; then success "Build & push complete (tag: $VERSION)"; op_done "BUILD & PUSH" 0
+    else error "Some pushes failed — see summary above."; op_done "BUILD & PUSH" 1; fi
+    [[ -n "$RUN_LOG" ]] && note "full log: $RUN_LOG"
     RUN_LOG=""
 }
 
@@ -1154,7 +1222,9 @@ build_and_deploy() {
     local sel=(); mapfile -t sel < <(pick_services) || return 1
     [[ ${#sel[@]} -eq 0 ]] && { error "Nothing selected."; return 1; }
     get_version
-    info "Building (tag: $VERSION) and deploying: ${sel[*]}"
+    op_start "BUILD & DEPLOY"
+    kv "tag" "$VERSION"; kv "services" "${sel[*]}"
+    step "Building images..."
     local failed=() svc
     for svc in "${sel[@]}"; do
         build_service_raw "$svc" "$VERSION"
@@ -1162,9 +1232,14 @@ build_and_deploy() {
     done
     if [[ ${#failed[@]} -gt 0 ]]; then
         error "Build failed for: ${failed[*]} — not deploying."
-        return 1
+        op_done "BUILD & DEPLOY" 1; return 1
     fi
-    TAG="$VERSION" dc up -d --force-recreate "${sel[@]}" && success "Built & deployed: ${sel[*]}" || error "Deploy failed."
+    step "Recreating containers (up -d --force-recreate)..."
+    if TAG="$VERSION" dc up -d --force-recreate "${sel[@]}"; then
+        success "Built & deployed: ${sel[*]} (tag: $VERSION)"; op_done "BUILD & DEPLOY" 0
+    else
+        error "Deploy failed (see output above)."; op_done "BUILD & DEPLOY" 1
+    fi
 }
 
 show_build_contexts() {
@@ -1193,20 +1268,15 @@ show_build_contexts() {
 menu_build() {
     while true; do
         banner
-        echo "BUILD & PUSH  (open network only)"
-        echo "--------------------------------------------------------"
-        echo "Always builds from docker-compose.dev.yml. Each action prompts for"
-        echo "services — press Enter to select ALL. Push sends already-built images"
-        echo "(no rebuild); Build & Deploy builds AND starts. Verify contexts with 5."
-        echo "--------------------------------------------------------"
-        echo "1. Build                build service(s) (Enter = all)"
-        echo "2. Push                 push already-built image(s), no rebuild"
-        echo "3. Build & Push         build then push (logged)"
-        echo "4. Build & Deploy       build then start (open-network inner loop)"
-        echo "5. Show Build Contexts  verify folders before building"
-        echo "0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "BUILD & PUSH IMAGES ($ENVIRONMENT)"
+        ui_blurb "Builds from docker-compose.dev.yml (open network only). Each action prompts for services — Enter = all."
+        ui_item 1 "Build"           "build service(s) (Enter = all)"
+        ui_item 2 "Push"            "push already-built image(s), no rebuild"
+        ui_item 3 "Build & push"    "build then push (logged)"
+        ui_item 4 "Build & deploy"  "build then start (open-network inner loop)"
+        ui_item 5 "Show build contexts" "verify folders before building"
+        ui_back
+        ui_ask
         case $OPT in
             1) build_services ;;
             2) push_services ;;
@@ -1532,18 +1602,14 @@ show_version_history() {
 menu_release() {
     while true; do
         banner
-        echo "RELEASE MANAGEMENT ($ENVIRONMENT)"
-        echo "--------------------------------------------------------"
-        echo "Avoids the 'latest' trap: every deploy gets a real version and"
-        echo "is recorded, so you always know what's running and can revert."
-        echo "--------------------------------------------------------"
-        echo "1. Promote Build to Production   ship a tested build as a version"
-        echo "2. Rollback to Previous Version  redeploy any recorded version"
-        echo "3. Show Deployed Versions        ground truth: what's running now"
-        echo "4. Show Version History          every deploy/promote/rollback"
-        echo "0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "VERSIONS — THIS HOST ($ENVIRONMENT)"
+        ui_blurb "Avoids the 'latest' trap: every deploy gets a real version and is recorded, so you can revert."
+        ui_item 1 "Promote build to a version" "ship a tested build as a version"
+        ui_item 2 "Rollback to a version"      "redeploy any recorded version"
+        ui_item 3 "Show deployed versions"     "ground truth: what's running now"
+        ui_item 4 "Show version history"       "every deploy/promote/rollback"
+        ui_back
+        ui_ask
         case $OPT in
             1) promote_to_production ;;
             2) rollback_deployment ;;
@@ -1595,7 +1661,8 @@ pull_images() {
     require_project
     pull_source_check
     docker_login_check
-    dc pull
+    step "Pulling images from registry..."
+    if dc pull; then success "Pull complete."; else error "Pull failed (see output above)."; fi
 }
 
 sync_hub_to_registry() {
@@ -1836,20 +1903,20 @@ transfer_guide() {
     echo "Answer where you are, then use the arrow:"
     echo ""
     echo "  On the OPEN build box, just built images"
-    echo "     -> Build & Push  (or Registry > Push Images) : publish to Hub/registry"
+    echo "     -> Build & Push Images  (or Ship > Registry > Push) : publish to Hub/registry"
     echo ""
     echo "  On a PRIVATE host, want to run the current images"
-    echo "     -> Service Lifecycle > Update  (pulls for you)"
-    echo "        or Registry > Pull Images    : registry -> this host"
+    echo "     -> Deploy & Manage Services > Update  (pulls for you)"
+    echo "        or Ship > Registry > Pull           : registry -> this host"
     echo ""
     echo "  A box that reaches BOTH Hub AND the internal registry"
-    echo "     -> Registry > Sync Hub -> Registry : copy the APP images Hub -> internal"
-    echo "     -> Registry > Mirror an Image      : add ONE base image (postgres/minio/nginx)"
+    echo "     -> Ship > Registry > Copy app images: Hub -> registry"
+    echo "     -> Ship > Registry > Mirror a base image  (postgres/minio/nginx)"
     echo ""
     echo "  AIR-GAPPED (build box can't reach the registry at all)"
-    echo "     1. Images & Bundles > Save Image(s) -> Bundle   (make a .tar)"
-    echo "     2. Remote Transfer (SFTP) > Send a Bundle        (carry it across)"
-    echo "     3. Registry > Import Bundle -> Registry          (load + push on far side)"
+    echo "     1. Ship > Local Images & Bundles > Save images to a bundle"
+    echo "     2. Ship > Remote Transfer > Send a bundle      (carry it across)"
+    echo "     3. Ship > Registry > Load a transferred bundle (far side)"
     echo "--------------------------------------------------------"
     echo "One-liners:"
     echo "  Push    local built images  -> target (Hub/registry)"
@@ -1866,30 +1933,25 @@ transfer_guide() {
 menu_registry() {
     while true; do
         banner
-        echo "REGISTRY ($ENVIRONMENT) — push target: ${PUSH_TARGET:-mode default}"
-        echo "--------------------------------------------------------"
-        echo "Push/Pull follow your network mode: open -> Docker Hub,"
-        echo "private -> internal registry. Air-gapped: Save bundle (Image Mgmt)"
-        echo "-> SFTP -> Import (7). Browse (1-3) reads the internal registry."
-        echo "--------------------------------------------------------"
-        echo " BROWSE  (read-only, internal registry)"
-        echo "1. List Repositories              what's stored in the registry"
-        echo "2. List Tags                      pick a repo, see its versions"
-        echo "3. Coverage vs Compose            are this tier's images present?"
-        echo "4. Show Pull Sources              per-service: Registry vs Hub"
-        echo " TRANSFER"
-        echo "5. Push Images                    built/local images -> target"
-        echo "6. Pull Images                    target -> this host"
-        echo "7. Sync Hub -> Registry           needs both reachable"
-        echo "8. Import Bundle -> Registry      after SFTP transfer"
-        echo "9. Mirror an Image (Hub -> reg)   e.g. a new base image"
-        echo " CONFIG"
-        echo "10. Registry Status               show current config"
-        echo "11. Test Registry Connectivity"
-        echo "12. Which transfer do I use?      guide — push/pull/sync/mirror/bundle"
-        echo "0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "REGISTRY ($ENVIRONMENT) — push target: ${PUSH_TARGET:-mode default}"
+        ui_blurb "open -> Docker Hub, private -> internal registry. Air-gapped: bundle -> SFTP -> import (8)."
+        ui_group "BROWSE  (read-only)"
+        ui_item 1 "List repositories" "what's stored in the registry"
+        ui_item 2 "List tags"         "pick a repo, see its versions"
+        ui_item 3 "Are these images in the registry?"
+        ui_item 4 "Where does each image pull from?" "registry vs Hub"
+        ui_group "TRANSFER"
+        ui_item 5 "Push images"       "built/local images -> target"
+        ui_item 6 "Pull images"       "target -> this host"
+        ui_item 7 "Copy app images: Hub -> registry" "needs both reachable"
+        ui_item 8 "Load a transferred bundle into the registry"
+        ui_item 9 "Mirror a base image (Hub -> registry)" "e.g. postgres/minio"
+        ui_group "CONFIG"
+        ui_item 10 "Registry status"  "show current config"
+        ui_item 11 "Test registry connectivity"
+        ui_item 12 "Which transfer do I use?" "guide"
+        ui_back
+        ui_ask
         case $OPT in
             1) registry_list_repos ;;
             2) registry_list_tags ;;
@@ -1961,7 +2023,7 @@ env_sync_check() {
         done < "$ENV_FILE"
     done < <(get_services)
     echo ""
-    info "DRIFT = .env differs from the running container — Service Lifecycle > Update to apply."
+    info "DRIFT = .env differs from the running container — Deploy & Manage Services > Update to apply."
 }
 
 env_audit() {
@@ -1985,7 +2047,7 @@ env_audit() {
     fi
     echo ""
     if [[ -n "$extra" ]]; then
-        echo "$extra" | while read -r k; do [[ -n "$k" ]] && echo -e "  ${C_YELLOW}EXTRA${C_RESET}   $k (in .env, not used by any service in this compose — prune-able on this tier)"; done
+        echo "$extra" | while read -r k; do [[ -n "$k" ]] && echo -e "  ${C_YELLOW}EXTRA${C_RESET}   $k (in .env, not used by any service in this compose — prune-able on this server)"; done
     else
         info "No extra keys in .env."
     fi
@@ -2032,7 +2094,7 @@ env_preflight() {
 
 # Check the .env against BOTH compose files (dev + prod) at once — lists any
 # required var (referenced without a default) each file needs but .env lacks.
-# Run on the box holding the master .env to confirm it covers every tier.
+# Run on the box holding the master .env to confirm it covers every server.
 env_check_all_compose() {
     require_project
     [[ -f "$ENV_FILE" ]] || { error "$ENV_FILE missing."; return 1; }
@@ -2059,7 +2121,7 @@ env_check_all_compose() {
         fi
     done
     echo ""
-    [[ $any -eq 0 ]] && success "Master .env covers every tier's required vars." \
+    [[ $any -eq 0 ]] && success "Master .env covers every server's required vars." \
                      || warn "Add the MISSING vars above so both dev and prod deploy cleanly."
 }
 
@@ -2103,9 +2165,9 @@ env_clear_all() {
 }
 
 # Remove keys that are in .env but NOT referenced anywhere in this compose —
-# i.e. not mapped to any service, so this tier's containers never use them.
-# Ideal for the "copy the full .env to every server, then trim per tier"
-# workflow (e.g. admin-only vars on the client tier). Lists them; backup kept.
+# i.e. not mapped to any service, so this server's containers never use them.
+# Ideal for the "copy the full .env to every server, then trim per server"
+# workflow (e.g. admin-only vars on the client server). Lists them; backup kept.
 env_prune_extras() {
     require_project
     [[ -f "$COMPOSE_FILE" ]] || { error "No compose file selected."; return 1; }
@@ -2118,7 +2180,7 @@ env_prune_extras() {
     local cnt; cnt=$(echo "$extra" | grep -c .)
     echo "Extra keys (in $ENV_FILE, not used by any service in this compose):"
     echo "$extra" | sed 's/^/  /'
-    info "Safe to drop on THIS tier — other tiers may still need them, so keep"
+    info "Safe to drop on THIS server — other servers may still need them, so keep"
     info "your master .env elsewhere. A timestamped backup is kept regardless."
     confirm "Remove these $cnt key(s)?" || { info "Aborted."; return; }
     env_backup_file
@@ -2130,41 +2192,78 @@ env_prune_extras() {
     success "Removed $cnt extra key(s)."; audit "ENV-PRUNE-EXTRAS" "removed=$cnt file=$ENV_FILE"
 }
 
+# Compare .env against what's stored in Vault (secret/common|client|admin), using
+# the same # vault: section markers as init-vault.sh. Reports SYNC / DRIFT /
+# MISSING per key so you catch "edited .env but forgot to re-seed". Read-only.
+env_vault_check() {
+    need_project_env || return 1
+    local svc; svc=$(find_vault_service)
+    [[ -z "$svc" ]] && { info "No Vault service in this compose — nothing to compare."; return; }
+    local n; n=$(get_container_name "$svc"); [[ -z "$n" ]] && { error "Vault container not found (is it running?)."; return 1; }
+    local token; token=$(_vault_token "$n") || return 1
+    info "Comparing $ENV_FILE against Vault (secret/common|client|admin):"; echo ""
+    printf "  %-30s %-8s %s\n" "KEY" "SECTION" "STATE"
+    echo "  --------------------------------------------------------"
+    local section="common" line low key val vv rc
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        low=$(printf '%s' "$line" | tr 'A-Z' 'a-z')
+        case "$low" in
+            \#*vault*common*) section="common"; continue ;;
+            \#*vault*client*) section="client"; continue ;;
+            \#*vault*admin*)  section="admin";  continue ;;
+        esac
+        case "$line" in ""|\#*) continue ;; esac
+        case "$line" in *=*) : ;; *) continue ;; esac
+        key=$(printf '%s' "${line%%=*}" | tr -d ' ')
+        [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+        val="${line#*=}"
+        case "$val" in \"*\") val="${val#\"}"; val="${val%\"}" ;; \'*\') val="${val#\'}"; val="${val%\'}" ;; esac
+        vv=$(docker exec -e VAULT_TOKEN="$token" "$n" vault kv get -field="$key" "secret/$section" 2>/dev/null); rc=$?
+        local state
+        if [[ $rc -ne 0 ]]; then state="${C_RED}MISSING${C_RESET}"
+        elif [[ "$vv" == "$val" ]]; then state="${C_GREEN}SYNC${C_RESET}"
+        else state="${C_YELLOW}DRIFT${C_RESET}"; fi
+        printf "  %-30s %-8s %b\n" "$key" "$section" "$state"
+    done < "$ENV_FILE"
+    echo ""
+    info "DRIFT/MISSING = .env changed but Vault not re-seeded — use 'Re-seed Vault from .env'."
+}
+
 menu_env() {
     while true; do
         banner
-        echo "ENVIRONMENT"
-        echo "--------------------------------------------------------"
-        echo "Acts on the active env file: $ENV_FILE"
-        echo "(switch env/network in Setup > Switch Network Mode)."
-        echo "--------------------------------------------------------"
-        echo " VIEW"
-        echo "1. Env Status         list which keys are set / empty"
-        echo "2. Env Show All       values, secrets masked"
-        echo " CHECK"
-        echo "3. Env Audit          this compose vs .env — missing/extra"
-        echo "4. Check All Compose  dev + prod vs .env — required coverage"
-        echo "5. Env Sync Check     running containers vs .env — find drift"
-        echo "6. Deploy Preflight   fail-early check (malformed / missing required)"
-        echo " EDIT / CLEAN"
-        echo "7. Env Edit           open in an editor"
-        echo "8. Remove a Key       pick from list (backup kept)"
-        echo "9. Prune Extra Keys   drop keys not used by this compose (backup kept)"
-        echo "10. Clear ALL Keys    wipe the file — irreversible (backup kept)"
-        echo "0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "ENVIRONMENT (.env) ($ENVIRONMENT)"
+        ui_blurb "Acts on the active env file: $ENV_FILE"
+        ui_group "VIEW"
+        ui_item 1 "View .env (values masked)"
+        ui_group "CHECK"
+        ui_item 2 "Check .env vs compose"     "missing / extra keys"
+        ui_item 3 "Check .env covers dev + prod compose"
+        ui_item 4 "Compare .env vs running containers" "drift"
+        ui_item 5 "Pre-deploy check"          ".env valid?"
+        ui_group "VAULT"
+        ui_item 6 "Vault sync check"          ".env vs Vault"
+        ui_item 7 "Re-seed Vault from .env"
+        ui_group "EDIT / CLEAN"
+        ui_item 8 "Edit .env (open editor)"
+        ui_item 9 "Remove a key"              "backup kept"
+        ui_item 10 "Remove keys unused by this compose" "backup kept"
+        ui_item 11 "Clear ALL keys"           "irreversible (backup kept)"
+        ui_back
+        ui_ask
         case $OPT in
-            1) env_status ;;
-            2) env_show_all ;;
-            3) env_audit ;;
-            4) env_check_all_compose ;;
-            5) env_sync_check ;;
-            6) env_preflight && success "Preflight OK — no malformed lines or missing required vars." ;;
-            7) env_edit ;;
-            8) env_remove_key ;;
-            9) env_prune_extras ;;
-            10) env_clear_all ;;
+            1) env_show_all ;;
+            2) env_audit ;;
+            3) env_check_all_compose ;;
+            4) env_sync_check ;;
+            5) env_preflight && success "Preflight OK — no malformed lines or missing required vars." ;;
+            6) env_vault_check ;;
+            7) vault_reseed ;;
+            8) env_edit ;;
+            9) env_remove_key ;;
+            10) env_prune_extras ;;
+            11) env_clear_all ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -2189,12 +2288,17 @@ deploy() {
     local svcs=(); mapfile -t svcs < <(pick_services) || return 1
     [[ ${#svcs[@]} -eq 0 ]] && { error "Nothing selected."; return 1; }
     get_version_for_deploy || return 1
-    info "Deploying $ENVIRONMENT (tag: $VERSION) from local image: ${svcs[*]}"
+    op_start "DEPLOY"
+    kv "tag" "$VERSION"; kv "services" "${svcs[*]}"; kv "source" "local image (no pull)"
+    step "Starting containers (up -d)..."
     if TAG="$VERSION" dc --env-file "$ENV_FILE" up -d "${svcs[@]}"; then
         record_deployed_version "$VERSION" "deploy(${svcs[*]})"
-        success "Deployed: ${svcs[*]}"
+        success "Deployed: ${svcs[*]} (tag: $VERSION)"
+        note "next: Monitor > Health check"
+        op_done "DEPLOY" 0
     else
-        error "Deploy failed."
+        error "Deploy failed — containers not started (see output above)."
+        op_done "DEPLOY" 1
     fi
 }
 
@@ -2211,25 +2315,34 @@ update_stack() {
     get_version_for_deploy || return 1
     pull_source_check
     docker_login_check
-    info "Update ($ENVIRONMENT, tag: $VERSION): pull -> migrate -> recreate  [${svcs[*]}]"
+    op_start "UPDATE"
+    kv "tag" "$VERSION"; kv "services" "${svcs[*]}"; kv "plan" "pull → migrate → recreate"
 
     # 1) Pull — NON-FATAL. An env-only change must still apply when the registry
     #    is unreachable (cross-subnet / offline): warn and continue on failure.
+    step "Pulling images (tag: $VERSION)..."
     if ! TAG="$VERSION" dc --env-file "$ENV_FILE" pull "${svcs[@]}"; then
         warn "Pull failed / registry unreachable — continuing with the local images."
     fi
     # 2) Flyway migrate (fail-fast) — a bad migration must not leave half-updated
     #    app containers running.
     if get_services | grep -qx flyway; then
-        info "Running Flyway migrations before recreate..."
-        run_flyway migrate || { error "Migration failed — aborting update (containers not recreated)."; return 1; }
+        step "Running Flyway migrations (before recreate)..."
+        if ! run_flyway migrate; then
+            error "Migration failed — containers NOT recreated (nothing changed)."
+            op_done "UPDATE" 1; return 1
+        fi
     fi
     # 3) Recreate so new image + new env/compose values land in the containers.
+    step "Recreating containers (up -d --force-recreate)..."
     if TAG="$VERSION" dc --env-file "$ENV_FILE" up -d --force-recreate "${svcs[@]}"; then
         record_deployed_version "$VERSION" "update(${svcs[*]})"
-        success "Update complete (tag: $VERSION). Verify with Environment > Env Sync Check."
+        success "Update complete (tag: $VERSION)"
+        note "verify: Environment > Compare .env vs running containers"
+        op_done "UPDATE" 0
     else
-        error "Recreate failed."
+        error "Recreate failed (see output above)."
+        op_done "UPDATE" 1
     fi
 }
 
@@ -2237,8 +2350,23 @@ restart() {
     require_project
     local svcs=(); mapfile -t svcs < <(pick_services) || return 1
     [[ ${#svcs[@]} -eq 0 ]] && { error "Nothing selected."; return 1; }
-    warn "Restart is process-only — it does NOT apply .env/compose changes (use Update for that)."
-    dc restart "${svcs[@]}" && success "Restarted: ${svcs[*]}" || error "Restart failed."
+    warn "A plain restart is process-only — it does NOT apply new .env/compose values."
+    if confirm "Apply new .env/compose values too? (recreate the container)"; then
+        need_project_env || return 1
+        # Recreate at the LAST-DEPLOYED tag (not an incremented one) so env is
+        # applied without changing the running version. Falls back to latest.
+        local vt; vt=$(awk -F'\t' -v e="$ENVIRONMENT" '$2==e{t=$3} END{print t}' "$(version_history_file)" 2>/dev/null); vt="${vt:-latest}"
+        info "Recreating ${svcs[*]} at tag '$vt' (applies current .env/compose)..."
+        if TAG="$vt" dc --env-file "$ENV_FILE" up -d --force-recreate "${svcs[@]}"; then
+            record_deployed_version "$vt" "restart-recreate(${svcs[*]})"
+            success "Recreated with current .env/compose: ${svcs[*]}"
+            info "Verify: Environment > Compare .env vs running containers."
+        else
+            error "Recreate failed."
+        fi
+    else
+        dc restart "${svcs[@]}" && success "Restarted (process only): ${svcs[*]}" || error "Restart failed."
+    fi
 }
 
 stop() {
@@ -2587,6 +2715,105 @@ _nginx_name() {
     get_container_name "$svc"
 }
 nginx_test()   { local n; n=$(_nginx_name) || return 1; docker exec "$n" nginx -t; }
+
+# --- nginx access-log parsing (main_ext format) ------------------------------
+# The log line is:
+#   remote_addr - user [time] "request" status bytes "referer" "ua" \
+#   rt=.. uct=".." uht=".." urt=".." host=".." xff=".."
+# Splitting on the double-quote gives stable fields regardless of spaces inside
+# request/UA, so this stays mawk-safe (no gawk-only 3-arg match needed):
+#   $2=request  $3=" status bytes "  $12=urt  $14=host  $16=xff  $1 -> remote_addr
+NGINX_LOG_DIR="nginx/logs"   # host mount from compose (./nginx/logs:/var/log/nginx)
+
+# Resolve the access/error log basename. Logs are named ${DOMAIN_NAME}.access.log
+# / ${DOMAIN_NAME}.error.log — so we resolve the domain from .env, and if that
+# file isn't present we fall back to the newest matching *.<kind>.log on disk
+# (handles multi-domain / unknown DOMAIN_NAME). $1 = access|error. Prints the
+# resolved HOST path, or empty (+return 1) if none found on the host mount.
+_nginx_log_host_path() {
+    local kind="${1:-access}" dir="$PROJECT_DIR/$NGINX_LOG_DIR" dom f
+    [[ -d "$dir" ]] || return 1
+    dom=$(_env_val DOMAIN_NAME "$ENV_FILE" 2>/dev/null)
+    [[ -n "$dom" && -f "$dir/$dom.$kind.log" ]] && { echo "$dir/$dom.$kind.log"; return 0; }
+    f=$(find "$dir" -maxdepth 1 -name "*.$kind.log" -printf '%T@\t%p\n' 2>/dev/null | sort -rn | head -n1 | cut -f2-)
+    [[ -n "$f" ]] && { echo "$f"; return 0; }
+    return 1
+}
+
+# Read the last N lines of a log ($2=access|error). Prefer the host-mounted file
+# (fast, works even if the container is down); else read from inside the container.
+nginx_log_read() {
+    local n="${1:-5000}" kind="${2:-access}" hp
+    hp=$(_nginx_log_host_path "$kind") && { tail -n "$n" "$hp"; return 0; }
+    local cn dom; cn=$(_nginx_name) || return 1
+    dom=$(_env_val DOMAIN_NAME "$ENV_FILE" 2>/dev/null)
+    if [[ -n "$dom" ]]; then
+        docker exec "$cn" sh -c "tail -n $n /var/log/nginx/$dom.$kind.log" 2>/dev/null
+    else
+        docker exec "$cn" sh -c "tail -n $n \$(ls -t /var/log/nginx/*.$kind.log 2>/dev/null | head -n1)" 2>/dev/null
+    fi
+}
+_nginx_log_src()  { local p; p=$(_nginx_log_host_path access) && echo "host: $(basename "$p")" || echo "container"; }
+_nginx_log_lines(){ local n; read -rp "Scan how many recent lines? [5000]: " n; echo "${n:-5000}"; }
+_nginx_log_topn() { local t; read -rp "Show top how many? [15]: " t; echo "${t:-15}"; }
+# Fail early with a clear message if there's simply no log to read.
+_nginx_log_guard(){ [[ -n "$(nginx_log_read 1 2>/dev/null)" ]] || { error "No nginx access log found (host mount or container)."; return 1; }; }
+
+nginx_log_status() {
+    require_project; _nginx_log_guard || return 1
+    local n; n=$(_nginx_log_lines)
+    op_start "NGINX LOG — STATUS"
+    kv "source" "$(_nginx_log_src)"; kv "scanned" "$n lines"
+    nginx_log_read "$n" | awk -F'"' '
+        { split($3,a," "); s=a[1]
+          if (s ~ /^[0-9]+$/) { tot++; c[substr(s,1,1)"xx"]++
+            if (s+0>=500) { n5++; if (n5<=10) { split($2,r," "); last[n5]=s" "r[1]" "r[2] } } } }
+        END{ printf "  2xx=%d  3xx=%d  4xx=%d  5xx=%d   (total %d)\n", c["2xx"],c["3xx"],c["4xx"],c["5xx"],tot
+             if (n5>0){ print ""; print "  recent 5xx:"; for(i=1;i<=n5;i++) print "    "last[i] } }'
+    op_done "NGINX LOG — STATUS" 0
+}
+
+nginx_log_slowest() {
+    require_project; _nginx_log_guard || return 1
+    local n top; n=$(_nginx_log_lines); top=$(_nginx_log_topn)
+    op_start "NGINX LOG — SLOWEST"
+    kv "source" "$(_nginx_log_src)"; kv "metric" "upstream_response_time (urt)"
+    printf "  %-9s %-6s %s\n" "urt(s)" "status" "request"
+    nginx_log_read "$n" | awk -F'"' '
+        { u=$12; if (u ~ /^[0-9.]+$/){ split($3,a," "); split($2,r," ")
+            printf "%s\t%s\t%s %s\n", u, a[1], r[1], r[2] } }' \
+        | sort -rn | head -n "$top" | awk -F'\t' '{ printf "  %-9s %-6s %s\n", $1, $2, $3 }'
+    op_done "NGINX LOG — SLOWEST" 0
+}
+
+nginx_log_top() {
+    require_project; _nginx_log_guard || return 1
+    local n top; n=$(_nginx_log_lines); top=$(_nginx_log_topn)
+    op_start "NGINX LOG — TOP PATHS & CLIENTS"
+    kv "source" "$(_nginx_log_src)"; kv "scanned" "$n lines"
+    step "Top $top paths"
+    nginx_log_read "$n" | awk -F'"' '{ split($2,r," "); if(r[2]!="") print r[2] }' \
+        | sort | uniq -c | sort -rn | head -n "$top" | awk '{ printf "  %6s  %s\n", $1, $2 }'
+    step "Top $top clients (xff if present, else remote_addr)"
+    nginx_log_read "$n" | awk -F'"' '{ x=$16; split($1,ra," "); ip=((x!="" && x!="-")?x:ra[1]); if(ip!="") print ip }' \
+        | sort | uniq -c | sort -rn | head -n "$top" | awk '{ printf "  %6s  %s\n", $1, $2 }'
+    op_done "NGINX LOG — TOP PATHS & CLIENTS" 0
+}
+
+nginx_log_errors() {
+    require_project
+    [[ -n "$(nginx_log_read 1 error 2>/dev/null)" ]] || { error "No nginx error log found (host mount or container)."; return 1; }
+    local top; top=$(_nginx_log_topn)
+    op_start "NGINX LOG — RECENT ERRORS"
+    local p; p=$(_nginx_log_host_path error) && kv "source" "host: $(basename "$p")" || kv "source" "container"
+    step "Last $top error-log lines"
+    nginx_log_read "$top" error
+    step "Error/crit/alert/emerg counts (last 5000 lines)"
+    nginx_log_read 5000 error | awk '
+        /\[error\]/{e++} /\[crit\]/{c++} /\[alert\]/{a++} /\[emerg\]/{m++}
+        END{ printf "  error=%d  crit=%d  alert=%d  emerg=%d\n", e,c,a,m }'
+    op_done "NGINX LOG — RECENT ERRORS" 0
+}
 nginx_reload() {
     local n; n=$(_nginx_name) || return 1
     if docker exec "$n" nginx -t; then
@@ -2699,19 +2926,96 @@ vault_audit() {
     docker exec -e VAULT_TOKEN="$token" "$n" vault token lookup
 }
 
+# Update ONE key in a KV path without touching the others (KV v2 patch). The value
+# is piped via stdin (key=-) so it's stored LITERALLY — safe for values with @, -,
+# $, spaces, quotes, etc. (the same class of bug the seeder had).
+vault_kv_patch() {
+    local n; n=$(_vault_name) || return 1
+    local token; token=$(_vault_token "$n") || return 1
+    echo "Secret path:"
+    echo "  1. secret/common"
+    echo "  2. secret/client"
+    echo "  3. secret/admin"
+    echo "  4. custom"
+    local psel; read -rp "Select [1-4]: " psel
+    local path
+    case "$psel" in
+        1) path="secret/common" ;;
+        2) path="secret/client" ;;
+        3) path="secret/admin" ;;
+        4) read -rp "Enter path (e.g. secret/xyz): " path; path=$(echo "$path" | xargs) ;;
+        *) error "Invalid selection."; return 1 ;;
+    esac
+    [[ -z "$path" ]] && { error "Path required."; return 1; }
+    local key; read -rp "Key name: " key; key=$(echo "$key" | xargs)
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { error "Key must be a valid name ([A-Za-z_][A-Za-z0-9_]*)."; return 1; }
+    local val; read -rsp "New value (hidden): " val; echo ""
+    [[ -z "$val" ]] && { confirm "Set '$key' to an EMPTY value?" || { info "Aborted."; return; }; }
+    confirm "Patch $path — set '$key' (other keys untouched)?" || { info "Aborted."; return; }
+    # value via stdin (key=-) avoids @/-/$ CLI-parsing issues; -i for stdin, no tty.
+    if printf '%s' "$val" | docker exec -i -e VAULT_TOKEN="$token" "$n" vault kv patch "$path" "$key=-"; then
+        success "Patched $path : $key."; audit "VAULT-PATCH" "path=$path key=$key"
+        info "If the app reads secrets at startup, recreate it to apply: Deploy & Manage Services > Update."
+    else
+        error "Patch failed — does '$path' exist? Create it first (Re-seed), then patch."
+    fi
+}
+
+# Force-update: re-run vault-init, which OVERWRITES secret/common|client|admin from
+# the current .env (put = full replace; keys removed from .env are dropped).
+vault_reseed() {
+    require_project
+    if ! get_services | grep -qx vault-init; then
+        error "No 'vault-init' service in this compose — can't re-seed here."; return 1
+    fi
+    warn "Re-seed OVERWRITES secret/common|client|admin from the current .env."
+    warn "Keys you removed from .env will be DROPPED from Vault. (KV v2 keeps old versions.)"
+    confirm "Force re-seed Vault from .env now?" || { info "Aborted."; return; }
+    info "Running: docker compose run --rm vault-init ..."
+    if dc --env-file "$ENV_FILE" run --rm vault-init; then
+        success "Vault re-seeded from .env."; audit "VAULT-RESEED" "force re-seed from .env"
+        info "If the app reads secrets at startup, recreate it: Deploy & Manage Services > Update."
+    else
+        error "Re-seed failed (is Vault up? check: Toolbox > Vault > Status)."
+    fi
+}
+
+# Convenience: force-recreate the app backends so they re-read Vault/.env on start.
+# (Updating Vault alone does nothing to a running app that reads secrets at boot.)
+# NOTE: recreates from the compose-resolved image tag. For version-pinned prod,
+# use Deploy & Manage Services > Update instead (it handles the tag/migrations).
+vault_apply_apps() {
+    need_project_env || return 1
+    # Discover services with "backend" in the name (backend, admin-backend, …) so
+    # this isn't tied to one project's naming.
+    local svcs=() s
+    while IFS= read -r s; do [[ -n "$s" ]] && svcs+=("$s"); done < <(get_services | grep -iE 'backend')
+    if [[ ${#svcs[@]} -eq 0 ]]; then
+        warn "No service with 'backend' in its name found in this compose."
+        confirm "Pick service(s) to recreate manually?" || return
+        mapfile -t svcs < <(pick_services) || return 1
+        [[ ${#svcs[@]} -eq 0 ]] && { error "Nothing selected."; return; }
+    fi
+    warn "Force-recreates: ${svcs[*]} — they'll re-read Vault/.env on startup."
+    confirm "Recreate ${svcs[*]} now?" || { info "Aborted."; return; }
+    if dc --env-file "$ENV_FILE" up -d --force-recreate "${svcs[@]}"; then
+        success "Recreated: ${svcs[*]}"; audit "VAULT-APPLY-RECREATE" "svcs=${svcs[*]}"
+    else
+        error "Recreate failed."
+    fi
+}
+
 # --- Service Toolbox: per-service submenus (router hides absent services) ---
 
 tb_general() {
     while true; do
         banner
-        echo "TOOLBOX — GENERAL ($ENVIRONMENT)"
-        echo "--------------------------------------------------------"
-        echo "1. Shell Into a Container       interactive shell"
-        echo "2. Run a Command in a Service   one-off exec"
-        echo "3. Show Container Env (table)   live runtime env, secrets masked"
-        echo "0. Back to Toolbox"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "SERVICE TOOLS — GENERAL ($ENVIRONMENT)"
+        ui_item 1 "Shell into a container"   "interactive shell"
+        ui_item 2 "Run a command in a service" "one-off exec"
+        ui_item 3 "Show container env (table)" "live runtime env, secrets masked"
+        ui_back
+        ui_ask
         case $OPT in
             1) shell_into_container ;;
             2) exec_in_service ;;
@@ -2726,20 +3030,18 @@ tb_general() {
 tb_postgres() {
     while true; do
         banner
-        echo "TOOLBOX — POSTGRES ($ENVIRONMENT)"
-        echo "--------------------------------------------------------"
-        echo "1. Reload Config                postgresql.conf + pg_hba (no restart)"
-        echo "2. psql Shell"
-        echo "3. List Databases"
-        echo "4. Active Connections"
-        echo "5. Database Sizes"
-        echo "6. Table Sizes                  top tables by total size"
-        echo "7. Long-Running Queries         active queries by duration"
-        echo "8. Kill a Query                 terminate a backend pid"
-        echo "9. Blocking Locks               who blocks whom"
-        echo "0. Back to Toolbox"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "SERVICE TOOLS — POSTGRES ($ENVIRONMENT)"
+        ui_item 1 "Reload config"       "postgresql.conf + pg_hba (no restart)"
+        ui_item 2 "psql shell"
+        ui_item 3 "List databases"
+        ui_item 4 "Active connections"
+        ui_item 5 "Database sizes"
+        ui_item 6 "Table sizes"         "top tables by total size"
+        ui_item 7 "Long-running queries" "active queries by duration"
+        ui_item 8 "Kill a query"        "terminate a backend pid"
+        ui_item 9 "Blocking locks"      "who blocks whom"
+        ui_back
+        ui_ask
         case $OPT in
             1) pg_reload ;;
             2) pg_shell ;;
@@ -2760,20 +3062,18 @@ tb_postgres() {
 tb_minio() {
     while true; do
         banner
-        echo "TOOLBOX — MINIO ($ENVIRONMENT)"
-        echo "--------------------------------------------------------"
-        echo "1. List Buckets"
-        echo "2. List Objects in Bucket       recursive"
-        echo "3. Object Stat                  size · modified · metadata"
-        echo "4. Disk Usage"
-        echo "5. Admin Info"
-        echo "6. Make Bucket"
-        echo "7. Mirror Bucket -> Backup      one bucket -> .deploy-data/backups"
-        echo "8. Empty Bucket                 delete all objects — irreversible"
-        echo "9. Remove Bucket                delete bucket + contents — irreversible"
-        echo "0. Back to Toolbox"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "SERVICE TOOLS — MINIO ($ENVIRONMENT)"
+        ui_item 1 "List buckets"
+        ui_item 2 "List objects in bucket" "recursive"
+        ui_item 3 "Object stat"            "size · modified · metadata"
+        ui_item 4 "Disk usage"
+        ui_item 5 "Admin info"
+        ui_item 6 "Make bucket"
+        ui_item 7 "Mirror bucket -> backup" "one bucket -> .deploy-data/backups"
+        ui_item 8 "Empty bucket"           "delete all objects — irreversible"
+        ui_item 9 "Remove bucket"          "delete bucket + contents — irreversible"
+        ui_back
+        ui_ask
         case $OPT in
             1) minio_buckets ;;
             2) minio_ls ;;
@@ -2794,16 +3094,26 @@ tb_minio() {
 tb_nginx() {
     while true; do
         banner
-        echo "TOOLBOX — NGINX ($ENVIRONMENT)"
-        echo "--------------------------------------------------------"
-        echo "1. Test Config                  nginx -t"
-        echo "2. Reload Config                nginx -s reload (tests first)"
-        echo "0. Back to Toolbox"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "SERVICE TOOLS — NGINX ($ENVIRONMENT)"
+        ui_blurb "Reload/validate config, and parse the access/error logs (\${DOMAIN_NAME}.access|error.log)."
+        ui_group "CONFIG"
+        ui_item 1 "Test config"   "nginx -t"
+        ui_item 2 "Reload config" "nginx -s reload (tests first)"
+        ui_group "ACCESS LOG"
+        ui_item 3 "Status summary"    "2xx/3xx/4xx/5xx counts + recent 5xx"
+        ui_item 4 "Slowest requests"  "top N by upstream_response_time"
+        ui_item 5 "Top paths/clients" "busiest paths + client IPs"
+        ui_group "ERROR LOG"
+        ui_item 6 "Recent errors"     "last N lines + severity counts"
+        ui_back
+        ui_ask
         case $OPT in
             1) nginx_test ;;
             2) nginx_reload ;;
+            3) nginx_log_status ;;
+            4) nginx_log_slowest ;;
+            5) nginx_log_top ;;
+            6) nginx_log_errors ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -2814,18 +3124,19 @@ tb_nginx() {
 tb_vault() {
     while true; do
         banner
-        echo "TOOLBOX — VAULT ($ENVIRONMENT)"
-        echo "--------------------------------------------------------"
-        echo "1. Status                       sealed? · HA · storage · version"
-        echo "2. Unseal                       enter key share(s) — needed after restart"
-        echo "3. Seal                         emergency lockdown"
-        echo "4. List Secrets Engines         vault secrets list"
-        echo "5. List KV Path                 keys under a path"
-        echo "6. Read Secret                  kv get (masked; reveal on confirm)"
-        echo "7. Audit                        policies · auth methods · current token"
-        echo "0. Back to Toolbox"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "SERVICE TOOLS — VAULT ($ENVIRONMENT)"
+        ui_item 1 "Status"              "sealed? · HA · storage · version"
+        ui_item 2 "Unseal"             "enter key share(s) — needed after restart"
+        ui_item 3 "Seal"              "emergency lockdown"
+        ui_item 4 "List secrets engines" "vault secrets list"
+        ui_item 5 "List KV path"       "keys under a path"
+        ui_item 6 "Read a secret"      "masked; reveal on confirm"
+        ui_item 7 "Audit"             "policies · auth methods · current token"
+        ui_item 8 "Update a secret key" "patch one key (others untouched)"
+        ui_item 9 "Re-seed from .env"  "re-run vault-init: overwrite all"
+        ui_item 10 "Recreate backend(s)" "force-recreate so apps re-read"
+        ui_back
+        ui_ask
         case $OPT in
             1) vault_status ;;
             2) vault_unseal ;;
@@ -2834,6 +3145,9 @@ tb_vault() {
             5) vault_kv_list ;;
             6) vault_kv_get ;;
             7) vault_audit ;;
+            8) vault_kv_patch ;;
+            9) vault_reseed ;;
+            10) vault_apply_apps ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -2848,28 +3162,25 @@ menu_toolbox() {
     require_project
     while true; do
         banner
-        echo "SERVICE TOOLBOX ($ENVIRONMENT)"
-        echo "--------------------------------------------------------"
-        echo "Grouped by service; only groups present in this compose are shown."
-        echo "--------------------------------------------------------"
-        local cats=() labels=() cf="$COMPOSE_FILE"
-        cats+=(general); labels+=("General    shell · exec · container env")
+        ui_title "SERVICE TOOLS & SHELL ($ENVIRONMENT)"
+        ui_blurb "Grouped by service; only groups present in this compose are shown."
+        local cats=() names=() hints=() cf="$COMPOSE_FILE"
+        cats+=(general); names+=("General"); hints+=("shell · exec · container env")
         if grep -qiE 'postgres|POSTGRES_USER' "$cf" 2>/dev/null; then
-            cats+=(postgres); labels+=("Postgres   reload · psql · sizes · queries · locks")
+            cats+=(postgres); names+=("Postgres"); hints+=("reload · psql · sizes · queries · locks")
         fi
         if grep -qiE 'minio|MINIO_ROOT_USER' "$cf" 2>/dev/null; then
-            cats+=(minio); labels+=("MinIO      buckets · objects · mirror · empty/remove")
+            cats+=(minio); names+=("MinIO"); hints+=("buckets · objects · mirror · empty/remove")
         fi
         if grep -qiE 'nginx' "$cf" 2>/dev/null; then
-            cats+=(nginx); labels+=("Nginx      test · reload")
+            cats+=(nginx); names+=("Nginx"); hints+=("test · reload")
         fi
         if grep -qiE 'vault|VAULT_ADDR' "$cf" 2>/dev/null; then
-            cats+=(vault); labels+=("Vault      status · unseal/seal · secrets · audit")
+            cats+=(vault); names+=("Vault"); hints+=("status · unseal/seal · secrets · audit")
         fi
-        local i; for i in "${!cats[@]}"; do printf "%2d. %s\n" $((i + 1)) "${labels[$i]}"; done
-        echo " 0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        local i; for i in "${!cats[@]}"; do ui_item $((i + 1)) "${names[$i]}" "${hints[$i]}"; done
+        ui_back
+        ui_ask
         [[ "$OPT" == "0" ]] && return
         if [[ "$OPT" =~ ^[0-9]+$ ]] && (( OPT >= 1 && OPT <= ${#cats[@]} )); then
             case "${cats[$((OPT - 1))]}" in
@@ -2888,23 +3199,15 @@ menu_toolbox() {
 menu_service() {
     while true; do
         banner
-        echo "SERVICE LIFECYCLE ($ENVIRONMENT) — pulling from: $([[ "$NETWORK_MODE" == "private" ]] && echo "Internal Registry ($REGISTRY_URL)" || echo "Docker Hub")"
-        echo "--------------------------------------------------------"
-        echo "Deploy  = start/create from the LOCAL image (no pull) — minimal disruption."
-        echo "Update  = pull latest + migrate + force-recreate — applies new .env/compose"
-        echo "          AND new image versions (the everyday 'apply my changes')."
-        echo "Restart = process only — does NOT apply .env/compose changes."
-        echo "Stop    = stop selected (kept, not removed). Full teardown -> Volumes."
-        echo "New code on the open network -> Build > Build & Deploy."
-        echo "--------------------------------------------------------"
-        echo "Each verb prompts for services — press Enter to select ALL."
-        echo "1. Deploy     start/create from local image (no pull)"
-        echo "2. Update     pull + migrate + recreate (apply changes / new version)"
-        echo "3. Restart    process only (no config/env apply)"
-        echo "4. Stop       stop selected (kept, not removed)"
-        echo "0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "DEPLOY & MANAGE SERVICES ($ENVIRONMENT)"
+        ui_blurb "Pulls from: $([[ "$NETWORK_MODE" == "private" ]] && echo "registry ${REGISTRY_URL}" || echo "Docker Hub"). Applying a new .env needs a RECREATE." \
+                 "Each verb prompts for services — press Enter to select ALL."
+        ui_item 1 "Deploy"  "start/create from local image (no pull)"
+        ui_item 2 "Update"  "pull + migrate + recreate (apply changes / new version)"
+        ui_item 3 "Restart" "process only — or recreate to apply new .env (asks)"
+        ui_item 4 "Stop"    "kept, not removed  ·  full teardown -> Volumes"
+        ui_back
+        ui_ask
         case $OPT in
             1) deploy ;;
             2) update_stack ;;
@@ -2920,38 +3223,32 @@ menu_service() {
 menu_status() {
     while true; do
         banner
-        echo "STATUS & LOGS ($ENVIRONMENT) — observe only, no changes"
-        echo "--------------------------------------------------------"
-        echo " STATUS"
-        echo " 1. Services Overview         all: image · ports · status · health"
-        echo " 2. Service Details           one: ports · expose · volumes · env · resources"
-        echo " 3. Health Check / Status"
-        echo " 4. Live Dashboard            all services, auto-refresh"
-        echo " 5. Resource Report           CPU/MEM/uptime snapshot"
-        echo " LOGS   (live = stream; dump = save under logs/dumps/<service>/)"
-        echo " 6. Live Logs                 all services"
-        echo " 7. Live Logs                 single service"
-        echo " 8. Dump Logs to File         all services"
-        echo " 9. Dump Logs to File         single service"
-        echo "10. View a Saved Dump         pick from list"
-        echo " INSPECT"
-        echo "11. Inspect Container         raw runtime inspect"
-        echo "    (shell / exec / config reload live in Service Toolbox)"
-        echo " 0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "MONITOR — STATUS & LOGS ($ENVIRONMENT)"
+        ui_blurb "Observe only — no changes. (shell / run-a-command live in Service tools & shell.)"
+        ui_group "STATUS"
+        ui_item 1 "All services"     "image · ports · status · health"
+        ui_item 2 "One service"      "full details (ports · volumes · env · resources)"
+        ui_item 3 "Health check"
+        ui_item 4 "Live dashboard"   "auto-refresh"
+        ui_item 5 "Resource usage"   "CPU / MEM / uptime"
+        ui_group "LOGS"
+        ui_item 6 "Live logs (follow)"  "pick service(s), Enter = all"
+        ui_item 7 "Save logs to a file" "pick service(s), Enter = all"
+        ui_item 8 "Open a saved log file"
+        ui_group "INSPECT"
+        ui_item 9 "Inspect container" "raw docker inspect"
+        ui_back
+        ui_ask
         case $OPT in
             1) services_overview ;;
             2) service_details ;;
             3) health_check ;;
             4) live_dashboard ;;
             5) resource_report ;;
-            6) logs_all ;;
-            7) logs_one ;;
-            8) logs_dump_all ;;
-            9) logs_dump_one ;;
-            10) view_dump ;;
-            11) container_inspect ;;
+            6) logs_live ;;
+            7) logs_dump ;;
+            8) view_dump ;;
+            9) container_inspect ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -2985,6 +3282,27 @@ logs_dump_one() {
     local ts out dir; ts=$(date +%Y%m%d_%H%M%S); dir="$LOG_DIR/dumps/$svc"
     mkdir -p "$dir"; out="$dir/${ENVIRONMENT}_${ts}.log"
     dc logs --no-color --timestamps "$svc" > "$out"
+    success "Saved: $out"
+}
+
+# --- Consolidated logs: one action + service picker (Enter = all) ---
+# Live logs (follow) for chosen service(s); Enter = all.
+logs_live() {
+    require_project
+    local svcs=(); mapfile -t svcs < <(pick_services) || return 1
+    [[ ${#svcs[@]} -eq 0 ]] && { error "Nothing selected."; return 1; }
+    dc logs -f "${svcs[@]}" || true
+}
+
+# Save logs to a file for chosen service(s); Enter = all.
+logs_dump() {
+    require_project
+    local svcs=(); mapfile -t svcs < <(pick_services) || return 1
+    [[ ${#svcs[@]} -eq 0 ]] && { error "Nothing selected."; return 1; }
+    local ts out dir label; ts=$(date +%Y%m%d_%H%M%S)
+    [[ ${#svcs[@]} -eq 1 ]] && label="${svcs[0]}" || label="_all"
+    dir="$LOG_DIR/dumps/$label"; mkdir -p "$dir"; out="$dir/${ENVIRONMENT}_${ts}.log"
+    dc logs --no-color --timestamps "${svcs[@]}" > "$out"
     success "Saved: $out"
 }
 
@@ -3024,6 +3342,25 @@ view_deploy_log() {
 
 # --- Image Management ---
 list_images() { docker images; }
+
+# Keep the newest $KEEP_ARTIFACTS matches of a glob in a dir; delete older ones.
+# Usage: prune_keep <dir> <glob> [label]. Files OR dirs (minio_* is a folder).
+# No-op when KEEP_ARTIFACTS<=0. Prints what it removed so it's never silent.
+prune_keep() {
+    local dir="$1" glob="$2" label="${3:-old artifact}" keep="$KEEP_ARTIFACTS"
+    [[ "${keep:-0}" =~ ^[0-9]+$ ]] || return 0
+    [[ "$keep" -le 0 ]] && return 0
+    local all=() x
+    while IFS= read -r x; do [[ -e "$x" ]] && all+=("$x"); done \
+        < <(find "$dir" -maxdepth 1 -name "$glob" -printf '%T@\t%p\n' 2>/dev/null | sort -rn | cut -f2-)
+    (( ${#all[@]} <= keep )) && return 0
+    local i removed=0
+    for ((i=keep; i<${#all[@]}; i++)); do
+        rm -rf "${all[$i]}" && { removed=$((removed+1)); substep "pruned $label: $(basename "${all[$i]}")"; }
+    done
+    (( removed > 0 )) && note "kept newest $keep $label(s), removed $removed older (KEEP_ARTIFACTS=$keep)"
+    return 0
+}
 
 # Collect *.tar.gz under $IMAGE_DIR (recursively — covers bundles/ and
 # singles/ subfolders and any legacy files in the root) into the global
@@ -3242,6 +3579,7 @@ save_all_images() {
     logboth "Bundle: $(basename "$out")  ($saved image(s), total $(du -h "$out" 2>/dev/null | cut -f1))"
     success "Bundled: $(basename "$out")"
     audit "BUNDLE-SAVE" "file=$(basename "$out") images=$saved size=$(du -h "$out" 2>/dev/null | cut -f1)"
+    prune_keep "$BUNDLE_DIR" "${ENVIRONMENT}_bundle_*img.tar.gz" "saved bundle"
     RUN_LOG=""
     info "Contents:"
     tar -tzf "$out"   # so you can visually confirm it's not empty
@@ -3377,29 +3715,24 @@ remove_image() {
 menu_images() {
     while true; do
         banner
-        echo "IMAGE MANAGEMENT"
-        echo "--------------------------------------------------------"
-        echo "Bundles (Save ALL) live in images/bundles, single tars in"
-        echo "images/singles. Save ALL is the offline-transfer start; on the"
-        echo "far side use Registry > Import Bundle -> Registry to push."
-        echo "--------------------------------------------------------"
-        echo " LIST"
-        echo " 1. List Images (local docker)"
-        echo " 2. List Saved Bundles         transfer bundles (size + date)"
-        echo " 3. List Saved Image Tars      single saved images (size + date)"
-        echo " SAVE / LOAD"
-        echo " 4. Save Image(s) -> Bundle    pick services (Enter = all)"
-        echo " 5. Load a Bundle              load all images from a bundle"
-        echo " 6. Load Image Tar(s)          pick saved single tar(s)"
-        echo " DELETE"
-        echo " 7. Delete Saved Bundle/Image  pick from list — irreversible"
-        echo " 8. Delete ALL Saved (by type) bundles / singles / all — irreversible"
-        echo " DOCKER IMAGES"
-        echo " 9. Remove Docker Image        pick from list — irreversible"
-        echo "10. Docker Image Info          expected vs actual per service"
-        echo " 0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "LOCAL IMAGES & BUNDLES"
+        ui_blurb "Bundles are the offline-transfer start; on the far side use Ship > Registry > Load bundle."
+        ui_group "LIST"
+        ui_item 1 "List local docker images"
+        ui_item 2 "List saved bundles"    "transfer bundles (size + date)"
+        ui_item 3 "List saved image tars" "single saved images (size + date)"
+        ui_group "SAVE / LOAD"
+        ui_item 4 "Save images to a bundle" "pick services (Enter = all)"
+        ui_item 5 "Load images from a bundle"
+        ui_item 6 "Load images from saved tar(s)"
+        ui_group "DELETE"
+        ui_item 7 "Delete a saved bundle/tar" "irreversible"
+        ui_item 8 "Delete ALL saved (by type)" "bundles / tars / all — irreversible"
+        ui_group "DOCKER IMAGES"
+        ui_item 9 "Remove a docker image" "irreversible"
+        ui_item 10 "Image check"          "expected vs present per service"
+        ui_back
+        ui_ask
         case $OPT in
             1) list_images ;;
             2) list_bundles ;;
@@ -3442,20 +3775,16 @@ flyway_clean() {
 menu_flyway() {
     while true; do
         banner
-        echo "DATABASE MIGRATIONS — FLYWAY ($ENVIRONMENT)"
-        echo "--------------------------------------------------------"
-        echo "Drives the 'flyway' service. On the open network the image is"
-        echo "rebuilt each run so new .sql files apply — no manual commands."
-        echo "--------------------------------------------------------"
-        echo "1. Migrate            apply all pending migrations"
-        echo "2. Info / Status      applied vs pending"
-        echo "3. Validate           applied migrations match the .sql files"
-        echo "4. Repair             fix schema history after a failed migrate"
-        echo "5. Baseline           mark an existing DB as baselined"
-        echo "6. Clean              DROP everything — irreversible"
-        echo "0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "DATABASE MIGRATIONS — FLYWAY ($ENVIRONMENT)"
+        ui_blurb "Drives the 'flyway' service; on the open network the image rebuilds so new .sql applies."
+        ui_item 1 "Migrate"  "apply all pending migrations"
+        ui_item 2 "Status"   "applied vs pending"
+        ui_item 3 "Validate" "applied migrations match the .sql files"
+        ui_item 4 "Repair"   "fix schema history after a failed migrate"
+        ui_item 5 "Baseline" "mark an existing DB as baselined"
+        ui_item 6 "Clean"    "DROP everything — irreversible"
+        ui_back
+        ui_ask
         case $OPT in
             1) run_flyway migrate ;;
             2) run_flyway info ;;
@@ -3485,7 +3814,7 @@ db_backup() {
     local ts out; ts=$(date +%Y%m%d_%H%M%S); out="$BACKUP_DIR/${ENVIRONMENT}_${svc}_${ts}.sql.gz"
     info "Backing up $svc ($name) -> $out"
     ( docker exec "$name" sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' | gzip > "$out" ) & spinner $! "pg_dump $svc"
-    if wait $!; then success "Backup saved: $out"; else error "Backup failed."; rm -f "$out"; fi
+    if wait $!; then success "Backup saved: $out"; prune_keep "$BACKUP_DIR" "${ENVIRONMENT}_*.sql.gz" "DB backup"; else error "Backup failed."; rm -f "$out"; fi
 }
 
 db_restore() {
@@ -3547,6 +3876,7 @@ minio_backup() {
         return 1
     fi
     success "MinIO backup complete: $out"
+    prune_keep "$BACKUP_DIR" "minio_${ENVIRONMENT}_*" "MinIO backup"
 }
 
 minio_restore() {
@@ -3593,6 +3923,7 @@ vault_backup() {
        && docker cp "$name:/tmp/vault-backup.snap" "$out"; then
         docker exec "$name" rm -f /tmp/vault-backup.snap 2>/dev/null
         success "Vault snapshot saved: $out"
+        prune_keep "$BACKUP_DIR" "vault_${ENVIRONMENT}_*.snap" "Vault snapshot"
     else
         error "Vault snapshot failed (is storage = integrated/raft, and the token valid?)."
         rm -f "$out"
@@ -3648,19 +3979,14 @@ compose_down_remove_volumes() {
 menu_volumes() {
     while true; do
         banner
-        echo "VOLUME MANAGEMENT"
-        echo "--------------------------------------------------------"
-        echo "Volumes hold persistent data (DB files, uploads). Removing one"
-        echo "deletes that data. Lists ALL volumes host-wide, not just this"
-        echo "project — double-check the name before removing anything."
-        echo "--------------------------------------------------------"
-        echo "1. List Volumes"
-        echo "2. Inspect Volume"
-        echo "3. Remove Volume                   deletes its data — irreversible"
-        echo "4. Compose Down + Remove Volumes   deletes ALL data — irreversible"
-        echo "0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "VOLUMES ($ENVIRONMENT)"
+        ui_blurb "Volumes hold persistent data. Lists ALL volumes host-wide — check the name before removing."
+        ui_item 1 "List volumes"
+        ui_item 2 "Inspect a volume"
+        ui_item 3 "Remove a volume"          "deletes its data — irreversible"
+        ui_item 4 "Stop stack & DELETE all volumes" "deletes ALL data — irreversible"
+        ui_back
+        ui_ask
         case $OPT in
             1) list_volumes ;;
             2) inspect_volume ;;
@@ -3712,7 +4038,7 @@ docker_daemon_restart() {
     confirm "Really restart the Docker daemon?" || return
     if has_systemctl; then
         sudo systemctl restart docker && success "Docker daemon restarted."
-        info "Give it a few seconds, then check Deployment > Health Check for this project."
+        info "Give it a few seconds, then check Monitor: Status & Logs > Health check."
     else
         error "systemctl not available — restart Docker manually for this platform."
     fi
@@ -3782,33 +4108,28 @@ force_remove_container() {
 menu_system() {
     while true; do
         banner
-        echo "SYSTEM & HOST"
-        echo "--------------------------------------------------------"
-        echo "Action Log = this tool's own audit trail. CLEANUP prunes Docker"
-        echo "data. DAEMON + FORCE-KILL are HOST-WIDE — they affect ALL containers"
-        echo "on this host, every project. Double-check before confirming."
-        echo "--------------------------------------------------------"
-        echo " ACTION LOG"
-        echo " 1. View Action Log            deploy.log (audit trail)"
-        echo " CLEANUP"
-        echo " 2. Docker Disk Usage"
-        echo " 3. Cleanup                    prune unused Docker data (host-wide)"
-        echo " 4. Clean Old Data             logs/backups/bundles by age"
-        echo " DAEMON  (host-wide)"
-        echo " 5. Docker Daemon Status"
-        echo " 6. Start Docker Daemon"
-        echo " 7. Stop Docker Daemon         host-wide"
-        echo " 8. Restart Docker Daemon      host-wide"
-        echo " 9. Enable Docker on Boot"
-        echo "10. Show Docker Daemon Logs"
-        echo "11. Show Daemon Config         /etc/docker/daemon.json"
-        echo " FORCE-KILL  (host-wide)"
-        echo "12. Force Kill a Container     host-wide"
-        echo "13. Force Kill ALL Containers  host-wide — irreversible"
-        echo "14. Force Remove a Container   host-wide"
-        echo " 0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "SYSTEM & DOCKER HOST"
+        ui_blurb "DAEMON + FORCE-KILL are HOST-WIDE — they affect ALL containers on this host, every project."
+        ui_group "ACTION LOG"
+        ui_item 1 "View action log"        "deploy.log (audit trail)"
+        ui_group "CLEANUP"
+        ui_item 2 "Docker disk usage"
+        ui_item 3 "Prune unused Docker data" "host-wide"
+        ui_item 4 "Clean old logs/backups/bundles" "by age"
+        ui_group "DAEMON  (host-wide)"
+        ui_item 5 "Docker daemon status"
+        ui_item 6 "Start Docker daemon"
+        ui_item 7 "Stop Docker daemon"      "host-wide"
+        ui_item 8 "Restart Docker daemon"   "host-wide"
+        ui_item 9 "Enable Docker on boot"
+        ui_item 10 "Show Docker daemon logs"
+        ui_item 11 "Show daemon config"     "/etc/docker/daemon.json"
+        ui_group "FORCE-KILL  (host-wide)"
+        ui_item 12 "Force kill a container" "host-wide"
+        ui_item 13 "Force kill ALL containers" "host-wide — irreversible"
+        ui_item 14 "Force remove a container" "host-wide"
+        ui_back
+        ui_ask
         case $OPT in
             1) view_deploy_log ;;
             2) disk_usage ;;
@@ -3965,7 +4286,7 @@ full_backup() {
     cp "$COMPOSE_FILE" "$workdir/compose/" 2>/dev/null || true
 
     info "Compressing final archive (please wait, no progress bar for this step)..."
-    out="$BACKUP_DIR/backup_${ts}"
+    out="$BACKUP_DIR/${ENVIRONMENT}_full_${ts}"
     if command -v zip >/dev/null 2>&1; then
         (cd "$workdir" && zip -rq "${out}.zip" .); out="${out}.zip"
     else
@@ -3974,10 +4295,11 @@ full_backup() {
     rm -rf "$workdir"
     warn "Archive contains secrets/DB dump — store securely."
     success "Backup created: $out"
+    prune_keep "$BACKUP_DIR" "${ENVIRONMENT}_full_*" "full backup"
 }
 
 full_restore() {
-    local full; full=$(pick_backup_file 'backup_*.zip backup_*.tar.gz' 'full backup') || return 1
+    local full; full=$(pick_backup_file '*_full_*.zip *_full_*.tar.gz backup_*.zip backup_*.tar.gz' 'full backup') || return 1
     local FILE; FILE=$(basename "$full")
     confirm "This overwrites current DB/config. Irreversible. Continue?" || return
 
@@ -4008,28 +4330,23 @@ full_restore() {
 menu_backup() {
     while true; do
         banner
-        echo "BACKUPS & RESTORE ($ENVIRONMENT)"
-        echo "--------------------------------------------------------"
-        echo "Per-service (1-6) auto-detect: Postgres (POSTGRES_USER), MinIO"
-        echo "(MINIO_ROOT_USER), Vault (VAULT_ADDR). Restores pick from a list."
-        echo "Full (7-8) = everything (images+DB+env+compose) in one archive;"
-        echo "contains secrets, store securely. Backups -> $BACKUP_DIR"
-        echo "--------------------------------------------------------"
-        echo " DATABASE  (Postgres)"
-        echo "1. Backup Database    pg_dump"
-        echo "2. Restore Database   overwrites current data — irreversible"
-        echo " OBJECT STORAGE  (MinIO)"
-        echo "3. Backup MinIO       object storage (KYC documents)"
-        echo "4. Restore MinIO      overwrites matching objects"
-        echo " SECRETS  (Vault)"
-        echo "5. Backup Vault       Raft snapshot"
-        echo "6. Restore Vault      overwrites current state — irreversible"
-        echo " FULL PROJECT  (everything in one archive)"
-        echo "7. Full Project Backup"
-        echo "8. Full Project Restore   overwrites DB/config — irreversible"
-        echo "0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "BACKUPS & RESTORE ($ENVIRONMENT)"
+        ui_blurb "Auto-detects Postgres/MinIO/Vault. Full = images+DB+env+compose (has secrets)." \
+                 "Backups -> $BACKUP_DIR"
+        ui_group "DATABASE (Postgres)"
+        ui_item 1 "Back up database"  "pg_dump"
+        ui_item 2 "Restore database"  "overwrites current data — irreversible"
+        ui_group "OBJECT STORAGE (MinIO)"
+        ui_item 3 "Back up MinIO"     "object storage (KYC documents)"
+        ui_item 4 "Restore MinIO"     "overwrites matching objects"
+        ui_group "SECRETS (Vault)"
+        ui_item 5 "Back up Vault"     "Raft snapshot"
+        ui_item 6 "Restore Vault"     "overwrites current state — irreversible"
+        ui_group "FULL PROJECT"
+        ui_item 7 "Full project backup"
+        ui_item 8 "Full project restore" "overwrites DB/config — irreversible"
+        ui_back
+        ui_ask
         case $OPT in
             1) db_backup ;;
             2) db_restore ;;
@@ -4085,7 +4402,7 @@ remote_exec() {
 }
 
 # Capture a remote command's stdout into a variable (quiet; errors -> empty).
-# Used by env propagation to fetch the tier's compose + .env. Returns ssh's rc.
+# Used by env propagation to fetch the server's compose + .env. Returns ssh's rc.
 remote_capture() {
     local csv="$1" cmd="$2"
     parse_server "$csv"
@@ -4106,10 +4423,10 @@ _env_val() { grep -E "^[[:space:]]*$1=" "$2" 2>/dev/null | head -n1 | cut -d= -f
 _env_has() { grep -qE "^[[:space:]]*$1=" "$2" 2>/dev/null; }
 _env_mask() { case "$1" in *PASSWORD|*SECRET|*KEY|*TOKEN|*PASS) echo "****";; *) echo "$2";; esac; }
 
-# Propagate env vars from the UAT master .env to selected tier(s). For each tier
-# it reads THAT tier's OWN compose (over SSH) to learn which keys it needs — this
-# is the fix for the single-UAT-compose vs 3-tier-split mismatch. Only needed keys
-# are pushed (other tiers' secrets never land on the box). $1 = dryrun | apply.
+# Propagate env vars from the UAT master .env to selected server(s). For each server
+# it reads THAT server's OWN compose (over SSH) to learn which keys it needs — this
+# is the fix for the single-UAT-compose vs 3-server-split mismatch. Only needed keys
+# are pushed (other servers' secrets never land on the box). $1 = dryrun | apply.
 orch_env_sync() {
     local mode="${1:-dryrun}"
     need_project_env || return 1                 # local master .env must exist
@@ -4143,7 +4460,7 @@ orch_env_sync() {
         if [[ ${#adds[@]} -gt 0 || ${#conflicts[@]} -gt 0 ]]; then
             echo "  proposed (secrets masked):"
             for k in "${adds[@]}";      do printf "    + %-28s %s\n" "$k" "$(_env_mask "$k" "$(_env_val "$k" "$ENV_FILE")")"; done
-            for k in "${conflicts[@]}"; do printf "    ~ %-28s tier:%s -> master:%s\n" "$k" "$(_env_mask "$k" "$(_env_val "$k" "$te")")" "$(_env_mask "$k" "$(_env_val "$k" "$ENV_FILE")")"; done
+            for k in "${conflicts[@]}"; do printf "    ~ %-28s server:%s -> master:%s\n" "$k" "$(_env_mask "$k" "$(_env_val "$k" "$te")")" "$(_env_mask "$k" "$(_env_val "$k" "$ENV_FILE")")"; done
         fi
 
         if [[ "$mode" == "dryrun" ]]; then rm -f "$tc" "$te"; continue; fi
@@ -4158,7 +4475,7 @@ orch_env_sync() {
             echo "  How should I apply to $S_NAME's .env?"
             echo "    1. Add the ${#adds[@]} MISSING key(s) only — keep existing values as-is"
             echo "    2. Add missing + OVERRIDE the ${#conflicts[@]} differing value(s) with UAT's"
-            echo "    0. Skip this tier"
+            echo "    0. Skip this server"
             local ch; read -rp "  Choose [1/2/0]: " ch </dev/tty
             case "$ch" in
                 1) do_conflicts=0 ;;
@@ -4181,7 +4498,7 @@ orch_env_sync() {
         remote_exec "$csv" "cp '$S_ROOT/.env' '$S_ROOT/.env.bak.$ts' 2>/dev/null || true"
         if remote_put_file "$csv" "$merged" "$S_ROOT/.env"; then
             success "  Updated $S_NAME:.env (backup .env.bak.$ts) — added ${#adds[@]}$([[ $do_conflicts -eq 1 ]] && echo ", overwrote ${#conflicts[@]}")."
-            audit "ENV-PROPAGATE" "tier=$S_NAME add=${#adds[@]} overwrite=$([[ $do_conflicts -eq 1 ]] && echo ${#conflicts[@]} || echo 0)"
+            audit "ENV-PROPAGATE" "server=$S_NAME add=${#adds[@]} overwrite=$([[ $do_conflicts -eq 1 ]] && echo ${#conflicts[@]} || echo 0)"
             info "  Next: Release to $S_NAME (or Update locally there) to apply the new values."
         else
             error "  Failed to write .env on $S_NAME."
@@ -4319,7 +4636,7 @@ servers_edit() {
     local tmp; tmp=$(mktemp)
     while IFS= read -r l; do [[ "$l" == "$old" ]] && echo "$new" || echo "$l"; done < "$SERVERS_FILE" > "$tmp"
     mv "$tmp" "$SERVERS_FILE"
-    success "Updated '$name'. Re-run Release/Env for this tier to apply the new settings."
+    success "Updated '$name'. Re-run Release/Env for this server to apply the new settings."
     audit "SERVER-EDIT" "name=$name host=$host root=$dest transport=$transport"
 }
 
@@ -4336,9 +4653,9 @@ transfer_send_to() {
     scp "${sopts[@]}" "$2" "${S_USER}@${S_HOST}:${rdir}/"
 }
 
-# From a tier's compose FILE, print the concrete image refs it will run at $ver,
+# From a server's compose FILE, print the concrete image refs it will run at $ver,
 # resolving ${REGISTRY_URL} and ${TAG}/${TAG:-default}. This is what a bundle for
-# that tier MUST contain (same names, or the tier's `up` won't find the images).
+# that server MUST contain (same names, or the server's `up` won't find the images).
 _resolve_tier_images() {   # $1=compose_file  $2=ver
     local reg="${REGISTRY_URL:-}" ver="$2"
     grep -E '^[[:space:]]*image:' "$1" \
@@ -4348,11 +4665,11 @@ _resolve_tier_images() {   # $1=compose_file  $2=ver
       | sed '/^$/d' | sort -u
 }
 
-# Sanity + auto-pick: fetch a tier's compose, resolve the image refs it needs at
+# Sanity + auto-pick: fetch a server's compose, resolve the image refs it needs at
 # $ver, and show which are PRESENT locally on UAT (shippable in a bundle) vs
 # MISSING. Populates global TIER_PRESENT_REFS with the shippable refs. Because the
-# refs come from the tier's OWN compose, a bundle built from them can't have the
-# name-mismatch footgun. Returns 1 if the tier compose can't be read.
+# refs come from the server's OWN compose, a bundle built from them can't have the
+# name-mismatch footgun. Returns 1 if the server compose can't be read.
 tier_image_plan() {   # $1=csv  $2=ver
     parse_server "$1"
     local tc; tc=$(mktemp)
@@ -4363,7 +4680,7 @@ tier_image_plan() {   # $1=csv  $2=ver
     TIER_PRESENT_REFS=()
     [[ ${#refs[@]} -eq 0 ]] && { warn "  No image: refs found in $S_NAME compose."; return 0; }
     echo "  IMAGE PLAN — $S_NAME (tag: $2)"
-    printf "  %-46s %s\n" "IMAGE REF (as the tier will run it)" "LOCAL"
+    printf "  %-46s %s\n" "IMAGE REF (as the server will run it)" "LOCAL"
     local missing=0
     for r in "${refs[@]}"; do
         if docker image inspect "$r" >/dev/null 2>&1; then
@@ -4377,21 +4694,36 @@ tier_image_plan() {   # $1=csv  $2=ver
 }
 
 # Build a bundle tar.gz from an explicit list of image refs (quiet; prints the
-# bundle path on stdout). Used to auto-assemble exactly what a bundle tier needs.
-_bundle_from_refs() {   # $@ = refs
-    local ts base dir out r n=0
+# bundle path on stdout). Used to auto-assemble exactly what a bundle server needs.
+_bundle_from_refs() {   # $@ = refs   (stdout = final path ONLY; progress -> stderr)
+    local ts base dir out r n=0 total=$# idx=0 p sz
     ts=$(date +%Y%m%d_%H%M%S); base="${ENVIRONMENT}_tierbundle_${ts}"
     dir="$BUNDLE_DIR/$base"; mkdir -p "$dir"; : > "$dir/manifest.tsv"
+    info "  Building bundle from $total image(s) — this can take a few minutes..." >&2
     for r in "$@"; do
+        idx=$((idx + 1))
         local f="$dir/${r//[:\/]/_}.tar.gz"
-        if ( docker save "$r" | gzip > "$f" ) 2>/dev/null; then printf '%s\t%s\n' "$r" "$r" >> "$dir/manifest.tsv"; n=$((n + 1)); fi
+        ( docker save "$r" | gzip > "$f" ) 2>/dev/null & p=$!
+        spinner "$p" "  [$idx/$total] saving $r" >&2
+        if wait "$p"; then
+            sz=$(du -h "$f" 2>/dev/null | cut -f1)
+            success "  [$idx/$total] $r  (${sz:-?})" >&2
+            printf '%s\t%s\n' "$r" "$r" >> "$dir/manifest.tsv"; n=$((n + 1))
+        else
+            warn "  [$idx/$total] could not save $r — skipping" >&2; rm -f "$f"
+        fi
     done
     [[ $n -eq 0 ]] && { rm -rf "$dir"; return 1; }
-    out="${dir}_${n}img.tar.gz"; ( tar -czf "$out" -C "$BUNDLE_DIR" "$base" ) 2>/dev/null; rm -rf "$dir"
+    out="${dir}_${n}img.tar.gz"
+    ( tar -czf "$out" -C "$BUNDLE_DIR" "$base" ) 2>/dev/null & p=$!
+    spinner "$p" "  packing $n image(s) into one bundle" >&2
+    wait "$p"; rm -rf "$dir"
+    sz=$(du -h "$out" 2>/dev/null | cut -f1)
+    success "  bundle ready: $(basename "$out")  (${sz:-?})" >&2
     echo "$out"
 }
 
-# Standalone preflight: show the image plan for selected tier(s) at a tag.
+# Standalone preflight: show the image plan for selected server(s) at a tag.
 orch_image_plan() {
     require_project
     local servers; servers=$(pick_servers) || return 1
@@ -4405,103 +4737,106 @@ orch_image_plan() {
     done <<< "$servers"
 }
 
-# Release to selected tier(s), transport-aware. registry: remote `docker compose
-# pull`; bundle: AUTO-build a bundle of exactly the images the tier's compose needs
+# Release to selected server(s), transport-aware. registry: remote `docker compose
+# pull`; bundle: AUTO-build a bundle of exactly the images the server's compose needs
 # (see tier_image_plan) + ship + remote `docker load`. Both then run the
 # update_stack sequence REMOTELY (pull/load -> migrate-if-flyway -> force-recreate)
 # with `set -e` so a bad migration aborts before containers are recreated.
-# Release one tier. $1=server csv, $2=version tag, $3=assume_yes (skip the
-# per-tier Proceed confirm when releasing all). Returns: 0 ok · 1 failed · 2 skipped.
+# Release one server. $1=server csv, $2=version tag, $3=assume_yes (skip the
+# per-server Proceed confirm when releasing all). Returns: 0 ok · 1 failed · 2 skipped.
 _release_one_tier() {
     local csv="$1" ver="$2" assume="${3:-}"
     parse_server "$csv"
-    echo ""; logboth "════ Release to $S_NAME ($S_HOST) — transport: $S_TRANSPORT, tag: $ver ════"
+    step "Release to $S_NAME ($S_HOST) — transport: $S_TRANSPORT, tag: $ver"
     if [[ "$assume" != "yes" ]]; then
-        confirm "  Proceed with $S_NAME?" || { logboth "  [$(date '+%H:%M:%S')] $S_NAME: skipped by user."; return 2; }
+        confirm "  Proceed with $S_NAME?" || { substep "$S_NAME: skipped by user."; return 2; }
     fi
 
-    # --- Stage image onto the tier ---
+    # --- Stage image onto the server ---
     if [[ "$S_TRANSPORT" == "bundle" ]]; then
-        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ resolving images needed (tag $ver)..."
-        tier_image_plan "$csv" "$ver" || { error "  $S_NAME: cannot read tier compose."; return 1; }
+        substep "resolving images the server needs (tag $ver)..."
+        tier_image_plan "$csv" "$ver" || { error "$S_NAME: cannot read server compose."; return 1; }
         if [[ ${#TIER_PRESENT_REFS[@]} -eq 0 ]]; then
-            error "  $S_NAME: no shippable images present locally on UAT — build/pull them here, then retry."; return 1
+            error "$S_NAME: no shippable images present locally on UAT — build/pull them here, then retry."; return 1
         fi
         if [[ "$assume" != "yes" ]]; then
-            confirm "  Build a bundle of the ${#TIER_PRESENT_REFS[@]} present image(s) and ship to $S_NAME?" || { logboth "  $S_NAME: skipped."; return 2; }
+            confirm "  Build a bundle of the ${#TIER_PRESENT_REFS[@]} present image(s) and ship to $S_NAME?" || { substep "$S_NAME: skipped."; return 2; }
         fi
-        local bf; bf=$(_bundle_from_refs "${TIER_PRESENT_REFS[@]}") || { error "  $S_NAME: bundle build failed."; return 1; }
-        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ shipping $(basename "$bf") (SFTP)..."
-        transfer_send_to "$csv" "$bf" bundle || { error "  $S_NAME: transfer failed."; return 1; }
-        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ loading bundle on the tier (docker load)..."
-        remote_exec "$csv" "cd '$S_ROOT' && b=\$(ls -t .deploy-data/images/bundles/*.tar.gz 2>/dev/null | head -n1); [ -z \"\$b\" ] && { echo 'no bundle found on tier'; exit 1; }; tmp=\$(mktemp -d); tar -xzf \"\$b\" -C \"\$tmp\"; find \"\$tmp\" -name '*.tar.gz' -exec sh -c 'gunzip -c \"\$1\" | docker load' _ {} \\; ; rm -rf \"\$tmp\"; rm -f \"\$b\"" \
-            || { error "  $S_NAME: remote load failed."; return 1; }
-        rm -f "$bf"      # auto-created transfer bundle no longer needed (loaded on the tier)
-        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ cleaned up transfer bundle (local + tier)."
+        local bf; bf=$(_bundle_from_refs "${TIER_PRESENT_REFS[@]}") || { error "$S_NAME: bundle build failed."; return 1; }
+        substep "shipping $(basename "$bf") over SFTP..."
+        transfer_send_to "$csv" "$bf" bundle || { error "$S_NAME: transfer failed."; return 1; }
+        substep "loading the bundle on the server (docker load)..."
+        remote_exec "$csv" "cd '$S_ROOT' && b=\$(ls -t .deploy-data/images/bundles/*.tar.gz 2>/dev/null | head -n1); [ -z \"\$b\" ] && { echo 'no bundle found on server'; exit 1; }; tmp=\$(mktemp -d); tar -xzf \"\$b\" -C \"\$tmp\"; find \"\$tmp\" -name '*.tar.gz' -exec sh -c 'gunzip -c \"\$1\" | docker load' _ {} \\; ; rm -rf \"\$tmp\"; rm -f \"\$b\"" \
+            || { error "$S_NAME: remote load failed."; return 1; }
+        rm -f "$bf"      # auto-created transfer bundle no longer needed (loaded on the server)
+        substep "cleaned up the transfer bundle (local + server)."
     fi
 
     # Common prefix for each remote phase (cd + env for ${REGISTRY_URL}/${TAG})
     local pref="cd '$S_ROOT' && export REGISTRY_URL='${REGISTRY_URL:-}' TAG='$ver';"
 
-    # --- Phase 1: pull (registry tiers only; non-fatal) ---
+    # --- Phase 1: pull (registry servers only; non-fatal) ---
     if [[ "$S_TRANSPORT" == "registry" ]]; then
-        logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ pulling images from registry (can take a few min — live output below)..."
+        substep "pulling images from registry (can take a few min — live output below)..."
         remote_exec "$csv" "$pref docker compose --env-file .env pull" \
-            || logboth "  [$(date '+%H:%M:%S')] $S_NAME   pull failed/unreachable — continuing with local images."
+            || warn "$S_NAME: pull failed/unreachable — continuing with local images."
     fi
 
     # --- Phase 2: migrate (fail-fast; skips recreate on a bad migration) ---
-    logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ running migrations (flyway if present)..."
+    substep "running migrations (flyway if present)..."
     if ! remote_exec "$csv" "$pref if docker compose --env-file .env config --services | grep -qx flyway; then docker compose --env-file .env run --rm flyway migrate; else echo '(no flyway service — nothing to migrate)'; fi"; then
-        error "  [$S_NAME] migration FAILED — NOT recreating containers."
-        audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=migrate-fail"
+        error "$S_NAME: migration FAILED — containers NOT recreated (nothing changed)."
+        audit "ORCH-RELEASE" "server=$S_NAME transport=$S_TRANSPORT tag=$ver result=migrate-fail"
         return 1
     fi
 
     # --- Phase 3: recreate ---
-    logboth "  [$(date '+%H:%M:%S')] $S_NAME ▶ recreating containers (up -d --force-recreate)..."
+    substep "recreating containers (up -d --force-recreate)..."
     if remote_exec "$csv" "$pref docker compose --env-file .env up -d --force-recreate --remove-orphans"; then
-        logboth "  [$(date '+%H:%M:%S')] $S_NAME ✓ released (tag: $ver)."
+        success "$S_NAME released (tag: $ver)."
         record_deployed_version "$ver" "release->$S_NAME($S_TRANSPORT)"
-        audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=ok"
+        audit "ORCH-RELEASE" "server=$S_NAME transport=$S_TRANSPORT tag=$ver result=ok"
         return 0
     fi
-    error "  [$S_NAME] recreate FAILED (see remote output above)."
-    audit "ORCH-RELEASE" "tier=$S_NAME transport=$S_TRANSPORT tag=$ver result=up-fail"
+    error "$S_NAME: recreate FAILED (see remote output above)."
+    audit "ORCH-RELEASE" "server=$S_NAME transport=$S_TRANSPORT tag=$ver result=up-fail"
     return 1
 }
 
 orch_release() {
     require_project
-    [[ -z "${REGISTRY_URL:-}" ]] && warn "REGISTRY_URL not set — registry-transport tiers can't resolve \${REGISTRY_URL}/... images."
+    [[ -z "${REGISTRY_URL:-}" ]] && warn "REGISTRY_URL not set — registry-transport servers can't resolve \${REGISTRY_URL}/... images."
     local servers; servers=$(pick_servers) || return 1
     get_version_for_deploy || return 1
     local ver="$VERSION" csv
-    # ONE confirmation up front — you picked the tiers + tag, so don't re-ask per tier.
-    echo ""; echo "Release plan (tag: $ver):"
-    while IFS= read -r csv; do [[ -z "$csv" ]] && continue; parse_server "$csv"; printf "  - %-16s %s\n" "$S_NAME" "$S_TRANSPORT"; done <<< "$servers"
-    confirm "Proceed with release to the above tier(s)?" || { info "Aborted."; return; }
+    # ONE confirmation up front — you picked the servers + tag, so don't re-ask per server.
+    op_start "RELEASE"
+    kv "tag" "$ver"
+    note "servers to release (in the order shown):"
+    while IFS= read -r csv; do [[ -z "$csv" ]] && continue; parse_server "$csv"; kv "  $S_NAME" "$S_TRANSPORT"; done <<< "$servers"
+    confirm "Proceed with release to the above server(s)?" || { info "Aborted."; return; }
     open_run_log "release"
     while IFS= read -r csv; do
         [[ -z "$csv" ]] && continue
-        _release_one_tier "$csv" "$ver" yes      # assume-yes: no per-tier prompts
+        _release_one_tier "$csv" "$ver" yes      # assume-yes: no per-server prompts
     done <<< "$servers"
-    echo ""; logboth "Release run complete. Full log: $RUN_LOG"
+    op_done "RELEASE" 0
+    note "full log: $RUN_LOG"
     RUN_LOG=""
 }
 
-# Release to ALL saved tiers in dependency order: db -> client -> admin -> others.
-# Stops if the DB tier fails (app tiers depend on it); for later tiers, asks
-# whether to keep going so one failing app tier doesn't silently block the rest.
+# Release to ALL saved servers in dependency order: db -> client -> admin -> others.
+# Stops if the DB server fails (app servers depend on it); for later servers, asks
+# whether to keep going so one failing app server doesn't silently block the rest.
 orch_release_all() {
     require_project
-    [[ -z "${REGISTRY_URL:-}" ]] && warn "REGISTRY_URL not set — registry-transport tiers can't resolve \${REGISTRY_URL}/... images."
+    [[ -z "${REGISTRY_URL:-}" ]] && warn "REGISTRY_URL not set — registry-transport servers can't resolve \${REGISTRY_URL}/... images."
     servers_ensure_file
     local lines=() l
     while IFS= read -r l; do [[ -n "$l" && "$l" != \#* ]] && lines+=("$l"); done < <(grep -vE '^\s*(#|$)' "$SERVERS_FILE")
-    [[ ${#lines[@]} -eq 0 ]] && { error "No tiers saved (Manage Tiers first)."; return 1; }
+    [[ ${#lines[@]} -eq 0 ]] && { error "No servers saved (Manage Tiers first)."; return 1; }
 
-    # Order by role matched in the tier NAME: db first, then client, then admin,
+    # Order by role matched in the server NAME: db first, then client, then admin,
     # then anything else (in file order).
     local ordered=() used="," i name role
     for role in db client admin; do
@@ -4515,7 +4850,7 @@ orch_release_all() {
 
     echo "Release order (db → client → admin):"
     local n=1; for l in "${ordered[@]}"; do parse_server "$l"; printf "  %d. %-16s %s\n" "$n" "$S_NAME" "$S_TRANSPORT"; n=$((n + 1)); done
-    confirm "Release to ALL ${#ordered[@]} tier(s) in this order (tag chosen next)?" || { info "Aborted."; return; }
+    confirm "Release to ALL ${#ordered[@]} server(s) in this order (tag chosen next)?" || { info "Aborted."; return; }
     get_version_for_deploy || return 1
     local ver="$VERSION" csv rc first=1
     open_run_log "release-all"
@@ -4525,10 +4860,10 @@ orch_release_all() {
         _release_one_tier "$csv" "$ver" yes; rc=$?
         if [[ $rc -eq 1 ]]; then
             if [[ $is_db -eq 1 ]]; then
-                error "DB tier failed — aborting the run (client/admin depend on it)."
+                error "DB server failed — aborting the run (client/admin depend on it)."
                 logboth "Release-all ABORTED after DB failure. Full log: $RUN_LOG"; RUN_LOG=""; return 1
             fi
-            confirm "  $S_NAME failed — continue with the remaining tier(s)?" || { logboth "Release-all stopped by user. Full log: $RUN_LOG"; RUN_LOG=""; return 1; }
+            confirm "  $S_NAME failed — continue with the remaining server(s)?" || { logboth "Release-all stopped by user. Full log: $RUN_LOG"; RUN_LOG=""; return 1; }
         fi
         first=0
     done
@@ -4536,7 +4871,7 @@ orch_release_all() {
     RUN_LOG=""
 }
 
-# Read-only: docker compose ps on selected tier(s).
+# Read-only: docker compose ps on selected server(s).
 orch_remote_status() {
     local servers; servers=$(pick_servers) || return 1
     local csv
@@ -4548,7 +4883,7 @@ orch_remote_status() {
     done <<< "$servers"
 }
 
-# Read-only: tail logs from ONE tier (optionally one service).
+# Read-only: tail logs from ONE server (optionally one service).
 orch_remote_logs() {
     local servers; servers=$(pick_servers) || return 1
     local csv; csv=$(echo "$servers" | head -n1)
@@ -4559,7 +4894,7 @@ orch_remote_logs() {
     remote_exec "$csv" "cd '$S_ROOT' && docker compose logs --tail $n $svc"
 }
 
-# Connectivity + readiness check for selected tier(s): SSH reachable, project
+# Connectivity + readiness check for selected server(s): SSH reachable, project
 # root present, compose/.env there, docker available.
 orch_tier_check() {
     local servers; servers=$(pick_servers) || return 1
@@ -4601,6 +4936,55 @@ pick_servers() {
 # UNDER each server's project root (see remote_path_for) so the file lands where
 # the far side's Import/Restore menus already look. Targets are shown + confirmed
 # before anything is sent, and the remote folder is created if missing.
+# Send a bundle OR backup — both auto-route into the server's .deploy-data/...
+transfer_send_artifact() {
+    echo "What to send:"
+    ui_item 1 "A saved image bundle" "-> .deploy-data/images/bundles"
+    ui_item 2 "A backup (DB/MinIO/full)" "-> .deploy-data/backups"
+    local a; read -rp "> " a
+    case "$a" in
+        1) local b; b=$(pick_bundle) && transfer_send "$b" bundle ;;
+        2) local f; f=$(pick_backup_file '*.sql.gz minio_*/ *_full_*.zip *_full_*.tar.gz backup_*.zip backup_*.tar.gz' 'backup') && transfer_send "$f" backup ;;
+        *) info "Cancelled." ;;
+    esac
+}
+
+# Send an arbitrary file/dir but ALWAYS inside the server's project root. You pick
+# a destination RELATIVE to that root; a leading "/" is stripped so nothing ever
+# lands at the filesystem root or a sibling of the project. Structure is preserved
+# and parent dirs are created. Blank -> .deploy-data/incoming.
+transfer_send_rel() {
+    local local_path="$1"
+    [[ -e "$local_path" ]] || { error "Local path not found: $local_path"; return 1; }
+    local rel; read -rp "Remote destination UNDER the project root (relative, blank = .deploy-data/incoming): " rel
+    rel=$(echo "$rel" | xargs); rel="${rel#/}"; rel="${rel%/}"     # force relative-to-root, no sibling/fs-root
+    [[ -z "$rel" ]] && rel=".deploy-data/incoming"
+    local servers; servers=$(pick_servers) || return 1
+    local name host user port key root rdir ok=0 fail=0
+    echo ""; echo "Planned: $(basename "$local_path") -> <root>/$rel/ on:"
+    while IFS=',' read -r name host user port key root; do
+        [[ -z "$name" ]] && continue; root="${root%/}"
+        printf "  %-16s -> %s\n" "$name" "${user}@${host}:${root}/${rel}/"
+    done <<< "$servers"
+    echo ""; confirm "Proceed?" || { info "Aborted."; return; }
+    while IFS=',' read -r name host user port key root; do
+        [[ -z "$name" ]] && continue; root="${root%/}"; rdir="${root}/${rel}"
+        local sshopts=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+        local scpopts=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+        [[ -n "$key" ]]  && { sshopts+=(-i "$key");  scpopts+=(-i "$key"); }
+        [[ -n "$port" ]] && { sshopts+=(-p "$port"); scpopts+=(-P "$port"); }
+        [[ -d "$local_path" ]] && scpopts+=(-r)
+        ssh "${sshopts[@]}" "${user}@${host}" "mkdir -p '$rdir'" 2>/dev/null
+        info "-> $name:$rdir/"
+        if scp "${scpopts[@]}" "$local_path" "${user}@${host}:${rdir}/"; then
+            success "   sent to $name:$rdir"; ok=$((ok+1)); audit "SFTP-SEND" "path=$(basename "$local_path") -> $name:$rdir result=ok"
+        else
+            error "   FAILED to $name"; fail=$((fail+1)); audit "SFTP-SEND" "path=$(basename "$local_path") -> $name:$rdir result=fail"
+        fi
+    done <<< "$servers"
+    echo ""; info "Sent OK: $ok   Failed: $fail"
+}
+
 transfer_send() {
     local local_path="$1" atype="${2:-file}"
     [[ -e "$local_path" ]] || { error "Local path not found: $local_path"; return 1; }
@@ -4682,18 +5066,14 @@ sftp_test_server() {
 menu_servers() {
     while true; do
         banner
-        echo "MANAGE SERVERS ($SERVERS_FILE)"
-        echo "--------------------------------------------------------"
-        echo "Saved SSH targets for transfers. Only the .pem key PATH is stored;"
-        echo "passwords are never saved (asked each time when no key is set)."
-        echo "--------------------------------------------------------"
-        echo "1. Add Server (guided)      verifies docker-compose.yml on the host"
-        echo "2. List Servers"
-        echo "3. Edit Server              change path / transport / host (re-verifies)"
-        echo "4. Remove Server"
-        echo "0. Back"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "MANAGE SERVERS"
+        ui_blurb "Saved SSH targets ($SERVERS_FILE). Only the .pem key PATH is stored; passwords never saved."
+        ui_item 1 "Add a server (guided)" "verifies docker-compose.yml on the host"
+        ui_item 2 "List servers"
+        ui_item 3 "Edit a server"         "change path / transport / host (re-verifies)"
+        ui_item 4 "Remove a server"
+        ui_back
+        ui_ask
         case $OPT in
             1) servers_add ;;
             2) servers_list ;;
@@ -4709,35 +5089,29 @@ menu_servers() {
 menu_transfer() {
     while true; do
         banner
-        echo "REMOTE TRANSFER (SFTP/SCP)"
-        echo "--------------------------------------------------------"
-        echo "Move bundles/backups/files between hosts over SSH — same server list as"
-        echo "Release Orchestration. Uses a server's .pem key when set, else asks the"
-        echo "password. Bundles/backups auto-land in the remote <root>/.deploy-data/..."
-        echo "--------------------------------------------------------"
-        echo " SEND  (this host -> server)"
-        echo "1. Send a Bundle              image bundle -> remote .deploy-data/images/bundles"
-        echo "2. Send a Backup              DB / MinIO / full backup -> remote .deploy-data/backups"
-        echo "3. Sync Config/Cert Folders   certs/config/vendor -> <root>/<same path> (structured)"
-        echo "4. Send Any File              ONE-OFF file -> tier project root (flattened; not for trees)"
-        echo " RECEIVE  (server -> this host)"
-        echo "5. Pull a File                from one server to a local folder"
-        echo " SERVERS"
-        echo "6. Manage Servers             add / list / edit / remove (guided)"
-        echo "7. Test Connection            ssh reachability + auth"
-        echo "0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "REMOTE TRANSFER (SFTP/SCP)"
+        ui_blurb "Move files to a server over SSH — ALWAYS inside the server's project root / .deploy-data." \
+                 "Same server list as Roll-out. Relative paths anchor under the root (never a sibling)."
+        ui_group "SEND  (this host -> server)"
+        ui_item 1 "Send a bundle / backup"   "auto -> .deploy-data/images or /backups"
+        ui_item 2 "Sync config/cert folders" "certs/config/vendor -> <root> (structured)"
+        ui_item 3 "Send a file/folder"       "-> under project root (you pick the subpath)"
+        ui_group "RECEIVE  (server -> this host)"
+        ui_item 4 "Pull a file"              "from one server to a local folder"
+        ui_group "SERVERS"
+        ui_item 5 "Manage servers"           "add / list / edit / remove"
+        ui_item 6 "Test connection"          "ssh reachability + auth"
+        ui_back
+        ui_ask
         case $OPT in
-            1) local b; b=$(pick_bundle) && transfer_send "$b" bundle ;;
-            2) local f; f=$(pick_backup_file '*.sql.gz minio_*/ backup_*.zip backup_*.tar.gz' 'backup') && transfer_send "$f" backup ;;
-            3) orch_sync_files ;;   # same structured folder-sync used by Release Orchestration
-            4) local p; read -rp "Local file path to send: " p; p=$(echo "$p" | xargs)
+            1) transfer_send_artifact ;;
+            2) orch_sync_files ;;   # structured folder-sync (same as Roll-out)
+            3) local p; read -rp "Local file/folder to send: " p; p=$(echo "$p" | xargs)
                command -v cygpath >/dev/null 2>&1 && p=$(cygpath -u "$p" 2>/dev/null || echo "$p")
-               [[ -n "$p" ]] && transfer_send "$p" file || info "Cancelled." ;;
-            5) transfer_pull ;;
-            6) menu_servers ;;
-            7) sftp_test_server ;;
+               [[ -n "$p" ]] && transfer_send_rel "$p" || info "Cancelled." ;;
+            4) transfer_pull ;;
+            5) menu_servers ;;
+            6) sftp_test_server ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -4761,8 +5135,8 @@ _compose_dump() {
     ' "$1"
 }
 
-# Dry-run: for the services a tier runs, show env keys + volume mounts that exist
-# in the UAT master compose but are MISSING in the tier's compose (and vice versa).
+# Dry-run: for the services a server runs, show env keys + volume mounts that exist
+# in the UAT master compose but are MISSING in the server's compose (and vice versa).
 orch_compose_drift() {
     require_project
     local servers; servers=$(pick_servers) || return 1
@@ -4775,7 +5149,7 @@ orch_compose_drift() {
         remote_capture "$csv" "cat '$S_ROOT/docker-compose.yml'" > "$tf"
         [[ -s "$tf" ]] || { error "  Cannot read $S_ROOT/docker-compose.yml on $S_NAME."; rm -f "$tf"; continue; }
         local tsvcs; tsvcs=$(grep -E '^  [A-Za-z0-9_.-]+:[[:space:]]*$' "$tf" | sed 's/[: ]//g' | sort -u)
-        [[ -z "$tsvcs" ]] && { warn "  No services parsed from tier compose."; rm -f "$tf"; continue; }
+        [[ -z "$tsvcs" ]] && { warn "  No services parsed from server compose."; rm -f "$tf"; continue; }
         local pat; pat=$(echo "$tsvcs" | paste -sd'|' -)
         local ud td; ud=$(mktemp); td=$(mktemp)
         _compose_dump "$COMPOSE_FILE" | grep -E "^($pat)$(printf '\t')" | sort -u > "$ud"
@@ -4789,7 +5163,7 @@ orch_compose_drift() {
     done <<< "$servers"
     echo ""
     info "Heuristic compare (env keys + volume mounts). For .env VALUES use Propagate Env."
-    info "Compose STRUCTURE isn't auto-merged — edit the tier compose (Manage Tiers shows its path) or scp an updated file."
+    info "Compose STRUCTURE isn't auto-merged — edit the server compose (Manage Tiers shows its path) or scp an updated file."
 }
 
 # scp a local file/dir to an explicit remote directory (preserving the item),
@@ -4804,9 +5178,9 @@ _scp_to() {
 }
 
 # Sync the compose's BIND-MOUNT host folders (the ./... paths — certs, vendor
-# JARs, nginx templates, postgres configs, etc.) from UAT to a tier. These live on
-# disk next to the compose and are easy to forget on a new tier. Shows a table
-# (present on UAT / present on tier), then copies the ones MISSING on the tier.
+# JARs, nginx templates, postgres configs, etc.) from UAT to a server. These live on
+# disk next to the compose and are easy to forget on a new server. Shows a table
+# (present on UAT / present on server), then copies the ones MISSING on the server.
 orch_sync_files() {
     require_project
     local servers; servers=$(pick_servers) || return 1
@@ -4816,7 +5190,7 @@ orch_sync_files() {
         parse_server "$csv"
         echo ""; info "== Bind-mount folders: UAT vs $S_NAME =="
         # Prefer the TIER's own compose for the list of mounts it needs; fall back
-        # to UAT's compose if the tier's isn't readable.
+        # to UAT's compose if the server's isn't readable.
         local tf; tf=$(mktemp); remote_capture "$csv" "cat '$S_ROOT/docker-compose.yml'" > "$tf"
         local srcfile="$COMPOSE_FILE"
         [[ -s "$tf" ]] && srcfile="$tf" || warn "  Tier compose unreadable — using UAT compose for the mount list."
@@ -4841,12 +5215,12 @@ orch_sync_files() {
         echo "  → ${#to_copy[@]} missing on $S_NAME, ${#present_both[@]} already present."
         [[ ${#all_local[@]} -eq 0 ]] && { warn "  Nothing on UAT to copy."; continue; }
 
-        # Explicit choice — never silently overwrite existing tier files.
+        # Explicit choice — never silently overwrite existing server files.
         local targets=()
         echo "  What should I copy to $S_NAME?"
         echo "    1. MISSING only (${#to_copy[@]}) — recommended, won't touch existing files"
         echo "    2. FORCE re-copy ALL (${#all_local[@]}) — OVERWRITES the ${#present_both[@]} existing folder(s) (updates changed certs/configs)"
-        echo "    0. Skip this tier"
+        echo "    0. Skip this server"
         local ch; read -rp "  Choose [1/2/0]: " ch </dev/tty
         case "$ch" in
             1) targets=("${to_copy[@]}") ;;
@@ -4864,7 +5238,7 @@ orch_sync_files() {
             if _scp_to "$csv" "$PROJECT_DIR/$rel" "$parent"; then ok=$((ok + 1)); else error "    failed: $rel"; fi
         done
         logboth "  [$(date '+%H:%M:%S')] $S_NAME: copied $ok/${#targets[@]} folder(s)$([[ "$ch" == 2 ]] && echo ' (force)')."
-        audit "SYNC-FILES" "tier=$S_NAME copied=$ok/${#targets[@]} mode=$([[ "$ch" == 2 ]] && echo force || echo missing-only)"
+        audit "SYNC-FILES" "server=$S_NAME copied=$ok/${#targets[@]} mode=$([[ "$ch" == 2 ]] && echo force || echo missing-only)"
         RUN_LOG=""
     done <<< "$servers"
     echo ""
@@ -4872,48 +5246,41 @@ orch_sync_files() {
     info "Absolute host paths (e.g. /etc/localtime) and named volumes are ignored — only ./... folders."
 }
 
-# --- Release Orchestration (UAT control node -> prod tiers) ---
+# --- Release Orchestration (UAT control node -> prod servers) ---
 menu_orchestrate() {
     while true; do
         banner
-        echo "RELEASE ORCHESTRATION — control node -> prod tiers"
-        echo "--------------------------------------------------------"
-        echo "From UAT: sync env + release (ship/pull -> migrate -> deploy) to the"
-        echo "tiers over SSH. Per-tier transport (registry|bundle) is set in Manage"
-        echo "Tiers. Start/stop stays LOCAL on each tier machine. Registry-transport"
-        echo "tiers must already be 'docker login'ed to the registry."
-        echo "--------------------------------------------------------"
-        echo " TIERS"
-        echo "1. Manage Tiers                 add / list / remove (servers + transport)"
-        echo "2. Tier Readiness Check         ssh · project root · compose/.env · docker"
-        echo " ENV & COMPOSE"
-        echo "3. Env Diff vs Tier(s)          dry-run: .env value diff (needed keys)"
-        echo "4. Propagate Env to Tier(s)     push needed keys (preview + confirm, backup)"
-        echo "5. Compose Drift vs Tier(s)     dry-run: env keys + volumes in UAT not in tier"
-        echo " RELEASE"
-        echo "6. Tier Image Plan (preflight)  what would ship + local presence (bundle)"
-        echo "7. Release to Tier(s)           pick one/some"
-        echo "8. Release to ALL               ordered: db → client → admin"
-        echo " DATA"
-        echo "9. Sync Config/Cert Folders     copy bind-mount ./folders you might miss (UAT → tier)"
-        echo " OBSERVE  (read-only)"
-        echo "10. Remote Status               docker compose ps"
-        echo "11. Remote Logs (tail)          last N lines from a tier"
-        echo "0. Back to Main Menu"
-        echo ""
-        read -rp "Select Option : " OPT
+        ui_title "ROLL OUT TO SERVERS — from this control node"
+        ui_blurb "Sync env + release (ship/pull -> migrate -> deploy) to servers over SSH." \
+                 "Per-server transport (registry|bundle) set in Manage servers. Start/stop stays local."
+        ui_group "SERVERS"
+        ui_item 1 "Manage servers"        "add / list / edit / remove (+ transport)"
+        ui_item 2 "Check a server is ready" "ssh · project root · compose/.env · docker"
+        ui_group "ENV & COMPOSE"
+        ui_item 3 "Sync env to server(s)" "preview .env vs server, then apply (backup)"
+        ui_item 4 "Compare compose with server" "env keys + volumes here but not on the server"
+        ui_group "RELEASE"
+        ui_item 5 "Preview what will ship" "images needed + local presence (bundle)"
+        ui_item 6 "Release to server(s)"  "pick one/some"
+        ui_item 7 "Release to ALL"        "ordered: db -> client -> admin"
+        ui_group "FILES"
+        ui_item 8 "Copy config/cert folders" "push bind-mount ./folders you might miss"
+        ui_group "OBSERVE  (read-only)"
+        ui_item 9 "Remote status"         "docker compose ps on a server"
+        ui_item 10 "Remote logs (tail)"   "last N lines from a server"
+        ui_back
+        ui_ask
         case $OPT in
             1) menu_servers ;;
             2) orch_tier_check ;;
-            3) orch_env_sync dryrun ;;
-            4) orch_env_sync apply ;;
-            5) orch_compose_drift ;;
-            6) orch_image_plan ;;
-            7) orch_release ;;
-            8) orch_release_all ;;
-            9) orch_sync_files ;;
-            10) orch_remote_status ;;
-            11) orch_remote_logs ;;
+            3) orch_env_sync apply ;;
+            4) orch_compose_drift ;;
+            5) orch_image_plan ;;
+            6) orch_release ;;
+            7) orch_release_all ;;
+            8) orch_sync_files ;;
+            9) orch_remote_status ;;
+            10) orch_remote_logs ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -4928,7 +5295,7 @@ else
     discover_compose_file   # returning user: just re-select the saved project
 fi
 
-menu_row() { printf "  %2s. %-24s %s\n" "$1" "$2" "$3"; }
+menu_row() { ui_item "$1" "$2" "$3"; }   # legacy alias -> render kit
 
 # Compact one-line status for the MAIN MENU only (not banner() — keeps submenus
 # fast). Instant, always-safe bits first (last tag from the history file); the
@@ -4954,62 +5321,135 @@ main_status_line() {
 }
 
 
+# --- Domain routers (thin: group overlapping menus; call existing menus unchanged) ---
+menu_ship() {
+    while true; do
+        banner
+        ui_title "IMAGES: REGISTRY & BUNDLES"
+        ui_blurb "Images only: the internal registry and local image bundles. (File transfer to servers is its own top-level menu.)"
+        ui_item 1 "Registry"               "browse · push · pull · sync · mirror"
+        ui_item 2 "Local images & bundles" "save · load · delete tars/bundles"
+        ui_back
+        ui_ask
+        case $OPT in
+            1) menu_registry ;;
+            2) menu_images ;;
+            0) return ;;
+            *) error "Invalid option"; pause ;;
+        esac
+    done
+}
+
+menu_rollout() {
+    while true; do
+        banner
+        ui_title "RELEASE & ROLL-OUT"
+        ui_blurb "Version this host (promote/rollback), and roll releases out to servers over SSH."
+        ui_item 1 "Versions (this host)" "promote · rollback · deployed · history"
+        ui_item 2 "Roll out to servers"  "env sync · release · remote status"
+        ui_back
+        ui_ask
+        case $OPT in
+            1) menu_release ;;
+            2) menu_orchestrate ;;
+            0) return ;;
+            *) error "Invalid option"; pause ;;
+        esac
+    done
+}
+
+menu_data() {
+    while true; do
+        banner
+        ui_title "BACKUPS & VOLUMES"
+        ui_blurb "Back up / restore data (DB · MinIO · Vault · full), and manage Docker volumes."
+        ui_item 1 "Backups & restore" "DB · MinIO · Vault · full project"
+        ui_item 2 "Volumes"           "list · inspect · remove (careful)"
+        ui_back
+        ui_ask
+        case $OPT in
+            1) menu_backup ;;
+            2) menu_volumes ;;
+            0) return ;;
+            *) error "Invalid option"; pause ;;
+        esac
+    done
+}
+
+menu_config() {
+    while true; do
+        banner
+        ui_title "SETUP & CONFIGURATION"
+        ui_blurb "One-time setup: prerequisites, network mode, registry creds — and the .env file."
+        ui_item 1 "Setup & diagnostics" "readiness · network mode · registry creds"
+        ui_item 2 "Environment (.env)"  "view · edit · audit · vault sync"
+        ui_back
+        ui_ask
+        case $OPT in
+            1) menu_setup ;;
+            2) menu_env ;;
+            0) return ;;
+            *) error "Invalid option"; pause ;;
+        esac
+    done
+}
+
 # --- Main menu ---
-# Menu taxonomy — keep new actions in the right domain and update all three
-# spots together (label row, case dispatch, and any "(N)" help references):
+# Menu taxonomy — 10 domains; routers group the overlapping areas (each router
+# calls the existing menu_* unchanged). Update label row + case dispatch together:
 #   SERVICE OPERATIONS  1 menu_service · 2 menu_status · 3 menu_toolbox · 4 menu_flyway
-#   BUILD & SHIP        5 menu_build · 6 menu_registry · 7 menu_release
-#   DATA & STORAGE      8 menu_backup · 9 menu_images · 10 menu_volumes · 11 menu_transfer
-#   SYSTEM & UTILITY    12 menu_setup · 13 menu_env · 14 menu_system
-#   ORCHESTRATION       15 menu_orchestrate  (UAT control node -> prod tiers)
+#   BUILD & SHIP        5 menu_build · 6 menu_ship{registry,images,transfer} · 7 menu_rollout{release,orchestrate}
+#   DATA                8 menu_data{backup,volumes}
+#   SYSTEM & UTILITY    9 menu_config{setup,env} · 10 menu_system
 # Placement rule of thumb: acts on THIS project's containers -> Service Ops;
-# produces/ships images -> Build & Ship; persistent data/artifacts -> Data;
-# tool/host/diagnostics -> System & Utility.
+# produces/ships images -> Build & Ship; persistent data -> Data; tool/host -> System.
 while true; do
     banner
     main_status_line
-    echo "MAIN MENU"
-    echo "========================================================"
-    echo " SERVICE OPERATIONS"
-    menu_row 1  "Service Lifecycle"     "deploy · update · restart · stop"
-    menu_row 2  "Status & Logs"         "overview · health · logs · inspect"
-    menu_row 3  "Service Toolbox"       "shell · exec · Postgres · MinIO · nginx"
-    menu_row 4  "Database Migrations"   "Flyway: migrate · info · validate · repair"
-    echo " BUILD & SHIP  (open network)"
-    menu_row 5  "Build & Push"          "build · push · build & deploy (Enter = all)"
-    menu_row 6  "Registry"              "push · pull · mirror · import bundle"
-    menu_row 7  "Release"               "promote · rollback · version history"
-    echo " DATA & STORAGE"
-    menu_row 8  "Backups & Restore"     "DB · MinIO · Vault · full project"
-    menu_row 9  "Images & Bundles"      "save · load · transfer · delete"
-    menu_row 10 "Volumes"               "persistent data volumes (careful)"
-    menu_row 11 "Remote Transfer (SFTP)" "send/pull bundles·backups·files over SSH"
-    echo " SYSTEM & UTILITY"
-    menu_row 12 "Setup & Diagnostics"   "prereqs · validate · network mode · connectivity"
-    menu_row 13 "Environment (.env)"    "view · edit · audit · drift"
-    menu_row 14 "System & Host"         "action log · cleanup · daemon · force-kill (host-wide)"
-    echo " ORCHESTRATION  (from the UAT control node)"
-    menu_row 15 "Release Orchestration" "env sync · release to prod tiers over SSH"
+    ui_title "MAIN MENU"
+    ui_group "QUICK ACTIONS  (type the letter)"
+    ui_item "b" "Build & push"       "build images + push to registry"
+    ui_item "u" "Update"             "pull + migrate + recreate (apply changes)"
+    ui_item "p" "Pull images"        "fetch latest from registry"
+    ui_item "r" "Release to servers" "promote + roll out over SSH"
+    ui_item "s" "Status"             "services overview"
+    ui_group "SERVICE OPERATIONS"
+    ui_item 1  "Deploy & manage services" "deploy · update · restart · stop"
+    ui_item 2  "Monitor: status & logs"   "overview · health · logs · inspect"
+    ui_item 3  "Service tools & shell"    "shell · Postgres · MinIO · Vault · nginx"
+    ui_item 4  "Database migrations"      "Flyway: migrate · status · validate"
+    ui_group "BUILD & SHIP"
+    ui_item 5  "Build & push images"      "build · push · build & deploy"
+    ui_item 6  "Images: registry & bundles" "registry · save/load bundles"
+    ui_item 7  "Release & roll-out"       "promote/rollback · roll out to servers"
+    ui_item 8  "Remote transfer (SFTP)"   "send/pull files & folders to a server"
+    ui_group "DATA"
+    ui_item 9  "Backups & volumes"        "back up/restore · manage volumes"
+    ui_group "SYSTEM & UTILITY"
+    ui_item 10 "Setup & configuration"    "readiness · network mode · registry · .env"
+    ui_item 11 "System & Docker host"     "action log · cleanup · daemon · force-kill"
     echo ""
-    menu_row 0  "Exit" ""
-    echo ""
-    read -rp "Select Option : " OPTION
-    case $OPTION in
+    ui_item 0  "Exit"
+    ui_ask
+    case "${OPT,,}" in
+        b) build_and_push;    pause; continue ;;
+        u) update_stack;      pause; continue ;;
+        p) pull_images;       pause; continue ;;
+        r) orch_release;      pause; continue ;;
+        s) services_overview; pause; continue ;;
+    esac
+    case $OPT in
         1) menu_service ;;
         2) menu_status ;;
         3) menu_toolbox ;;
         4) menu_flyway ;;
         5) menu_build ;;
-        6) menu_registry ;;
-        7) menu_release ;;
-        8) menu_backup ;;
-        9) menu_images ;;
-        10) menu_volumes ;;
-        11) menu_transfer ;;
-        12) menu_setup ;;
-        13) menu_env ;;
-        14) menu_system ;;
-        15) menu_orchestrate ;;
+        6) menu_ship ;;
+        7) menu_rollout ;;
+        8) menu_transfer ;;
+        9) menu_data ;;
+        10) menu_config ;;
+        11) menu_system ;;
         0) exit 0 ;;
         *) error "Invalid option"; pause ;;
     esac

@@ -1,0 +1,363 @@
+version: "3.8"
+
+x-timezone: &timezone
+  TZ: Asia/Kolkata
+
+services:
+  nginx:
+    image: mgawade04/p9ekyc-nginx:latest
+    container_name: p9ekyc-nginx
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 384m }
+        reservations: { memory: 128m }
+    ports:
+      - "8000:80"
+      - "443:443"
+    volumes:
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+      - ./nginx/logs:/var/log/nginx
+      - ./nginx/templates:/etc/nginx/templates:ro
+      - ./p9EkycService/src/main/resources/email_images:/usr/share/nginx/email_images:ro
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+    env_file:
+      - .env
+    depends_on:
+      frontend:
+        condition: service_started
+      backend:
+        condition: service_healthy
+      admin-frontend:
+        condition: service_started
+      admin-backend:
+        condition: service_healthy
+    environment:
+      <<: *timezone
+      DOMAIN_NAME: ${DOMAIN_NAME}
+      ADMIN_DOMAIN_NAME: ${ADMIN_DOMAIN_NAME}
+      FRONTEND_PORT: ${FRONTEND_PORT}
+      ADMIN_FRONTEND_PORT: ${ADMIN_FRONTEND_PORT}
+      BACKEND_PORT: ${BACKEND_PORT}
+      ADMIN_BACKEND_PORT: ${ADMIN_BACKEND_PORT}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  frontend:
+    image: mgawade04/p9ekyc-frontend:latest
+    container_name: p9ekyc-frontend
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 256m }
+    expose:
+      - "80"
+
+  backend:
+    image: mgawade04/p9ekyc-backend:latest
+    container_name: p9ekyc-backend
+    restart: unless-stopped
+    stop_grace_period: 40s
+    deploy:
+      resources:
+        limits: { cpus: "1.5", memory: 5g }
+        reservations: { memory: 1g }
+    expose:
+      - "8080"
+    env_file:
+      - .env
+    environment:
+      <<: *timezone
+      SPRING_JPA_HIBERNATE_DDL_AUTO: ${SPRING_JPA_HIBERNATE_DDL_AUTO:-validate}
+      SPRING_DATASOURCE_URL: ${DB_URL}
+      SPRING_DATASOURCE_USERNAME: ${DB_USERNAME}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+      DOMAIN_NAME: ${DOMAIN_NAME}
+      ADMIN_DOMAIN_NAME: ${ADMIN_DOMAIN_NAME}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      MINIO_DEFAULT_BUCKET: ${MINIO_DEFAULT_BUCKET:-p9-ekyc}
+      MINIO_CREATE_BUCKET_IF_MISSING: ${MINIO_CREATE_BUCKET_IF_MISSING:-true}
+      MINIO_PATH_STYLE_ACCESS: ${MINIO_PATH_STYLE_ACCESS:-true}
+      MINIO_REGION: ${MINIO_REGION:-us-east-1}
+      EKYC_STORAGE_FALLBACK_DIR: /data/ekyc_documents
+      EKYC_ENCRYPTION_ENABLED: ${EKYC_ENCRYPTION_ENABLED:-true}
+      EKYC_ENCRYPTION_SECRET_KEY: ${EKYC_ENCRYPTION_SECRET_KEY:-}
+      APP_EXTERNAL_CHECKS_ENABLED: ${APP_EXTERNAL_CHECKS_ENABLED:-true}
+      RAZORPAY_API_KEY: ${RAZORPAY_API_KEY:-}
+      RAZORPAY_API_SECRET: ${RAZORPAY_API_SECRET:-}
+      RAZORPAY_FUND_VALIDATION_URL: ${RAZORPAY_FUND_VALIDATION_URL:-https://api.razorpay.com/v1/fund_accounts/validations}
+      RAZORPAY_SOURCE_ACCOUNT_NUMBER: ${RAZORPAY_SOURCE_ACCOUNT_NUMBER:-}
+      CAMS_NAME_MATCH_PERCENTAGE: ${CAMS_NAME_MATCH_PERCENTAGE:-100}
+      CAMS_BASE_URL: ${CAMS_BASE_URL:-}
+      CAMS_FIU_ID: ${CAMS_FIU_ID:-}
+      CAMS_REDIRECTION_KEY: ${CAMS_REDIRECTION_KEY:-}
+      CAMS_USER_ID: ${CAMS_USER_ID:-}
+      CAMS_USE_CASE_ID: ${CAMS_USE_CASE_ID:-}
+      CAMS_AA_SUFFIX: ${CAMS_AA_SUFFIX:-@CAMSAA}
+      CAMS_INTEGRATED_TRIGGER_SMS_EMAIL: ${CAMS_INTEGRATED_TRIGGER_SMS_EMAIL:-N}
+      MAIL_FROM: ${MAIL_FROM:-}
+      MAIL_SMTP_HOST: ${MAIL_SMTP_HOST:-10.204.6.96}
+      MAIL_SMTP_PORT: ${MAIL_SMTP_PORT:-25}
+      EMAIL_ASSET_BASE_URL: ${EMAIL_ASSET_BASE_URL:-}
+      EKYC_NSDL_ESIGN_ENABLED: ${EKYC_NSDL_ESIGN_ENABLED:-false}
+      EKYC_NSDL_ESIGN_JAR_PATH: ${EKYC_NSDL_ESIGN_JAR_PATH:-/opt/nsdl/esign/NSDL_e-Gov_eSign2.1_V-1.0.jar}
+      EKYC_NSDL_ESIGN_ASP_ID: ${EKYC_NSDL_ESIGN_ASP_ID:-}
+      EKYC_NSDL_ESIGN_AUTH_MODE: ${EKYC_NSDL_ESIGN_AUTH_MODE:-1}
+      EKYC_NSDL_ESIGN_ALIAS: ${EKYC_NSDL_ESIGN_ALIAS:-}
+      EKYC_NSDL_ESIGN_PFX_PATH: ${EKYC_NSDL_ESIGN_PFX_PATH:-/certs/nsdl-esign/esign.pfx}
+      EKYC_NSDL_ESIGN_PFX_PASSWORD: ${EKYC_NSDL_ESIGN_PFX_PASSWORD:-}
+      EKYC_NSDL_ESIGN_TICK_IMAGE_PATH: ${EKYC_NSDL_ESIGN_TICK_IMAGE_PATH:-/opt/ekyc/pdf/check.png}
+      EKYC_ESIGN_TEST_PDF_FILE_PATH: ${EKYC_ESIGN_TEST_PDF_FILE_PATH:-/opt/ekyc/pdf/KycPDF.pdf}
+      EKYC_NSDL_ESIGN_RESPONSE_URL: ${EKYC_NSDL_ESIGN_RESPONSE_URL:-}
+      EKYC_NSDL_ESIGN_SUCCESS_REDIRECT_URL: ${EKYC_NSDL_ESIGN_SUCCESS_REDIRECT_URL:-}
+      EKYC_NSDL_ESIGN_FAILURE_REDIRECT_URL: ${EKYC_NSDL_ESIGN_FAILURE_REDIRECT_URL:-}
+      EKYC_NSDL_ESIGN_NAME_MATCH_THRESHOLD: ${EKYC_NSDL_ESIGN_NAME_MATCH_THRESHOLD:-50}
+    volumes:
+      # NSDL PFX (host-provided; never baked into the image)
+      - ./certs/nsdl:/certs/nsdl:ro
+      - ./certs/nsdl-esign:/certs/nsdl-esign:ro
+      # NSDL eSign vendor JAR (not packaged in WAR)
+      - ./vendor/nsdl-esign:/opt/nsdl/esign:ro
+      # KYC PDF templates / tick image (check.png). Do NOT bind-mount a missing tick.jpg
+      # file path — Docker creates a directory and NSDL JAR fails with "Is a directory".
+      # Env must be EKYC_NSDL_ESIGN_TICK_IMAGE_PATH=/opt/ekyc/pdf/check.png
+      - ./vendor/ekyc-pdf:/opt/ekyc/pdf:ro
+      # Runtime-generated JKS, output.sig, and per-application folders
+      - nsdl_jks:/data/nsdl_jks
+      # Optional path override for NsdlCredentialsConfig (cwd=/app); prefers this over classpath
+      - ./p9EkycService/config/nsdl:/app/config/nsdl:ro
+      - ./p9EkycService/config/razorpay:/app/config/razorpay:ro
+      - ekyc_documents:/data/ekyc_documents
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      flyway:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:8080/api/v1/health >/dev/null",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+
+  admin-frontend:
+    image: mgawade04/p9ekyc-admin-frontend:latest
+    container_name: p9ekyc-admin-frontend
+    restart: unless-stopped
+    expose:
+      - "80"
+
+  admin-backend:
+    image: mgawade04/p9ekyc-admin-backend:latest
+    container_name: p9ekyc-admin-backend
+    restart: unless-stopped
+    stop_grace_period: 40s
+    expose:
+      - "8080"
+    env_file:
+      - .env
+    environment:
+      <<: *timezone
+      SPRING_JPA_HIBERNATE_DDL_AUTO: ${SPRING_JPA_HIBERNATE_DDL_AUTO:-}
+      SPRING_DATASOURCE_URL: ${DB_URL}
+      SPRING_DATASOURCE_USERNAME: ${DB_USERNAME}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+      DOMAIN_NAME: ${DOMAIN_NAME}
+      ADMIN_DOMAIN_NAME: ${ADMIN_DOMAIN_NAME}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-}
+      MINIO_DEFAULT_BUCKET: ${MINIO_DEFAULT_BUCKET:-}
+      MINIO_CREATE_BUCKET_IF_MISSING: ${MINIO_CREATE_BUCKET_IF_MISSING:-}
+      MINIO_PATH_STYLE_ACCESS: ${MINIO_PATH_STYLE_ACCESS:-}
+      MINIO_REGION: ${MINIO_REGION:-}
+      EKYC_STORAGE_FALLBACK_DIR: /data/ekyc_documents
+      EKYC_ENCRYPTION_ENABLED: ${EKYC_ENCRYPTION_ENABLED:-s}
+      EKYC_ENCRYPTION_SECRET_KEY: ${EKYC_ENCRYPTION_SECRET_KEY:-}
+      BANNED_CLIENT_DB_URL: ${BANNED_CLIENT_DB_URL:-}
+      BANNED_CLIENT_DB_USERNAME: ${BANNED_CLIENT_DB_USERNAME:-}
+      BANNED_CLIENT_DB_PASSWORD: ${BANNED_CLIENT_DB_PASSWORD:-}
+      BACKOFFICE_SUBMISSION_URL: ${BACKOFFICE_SUBMISSION_URL:-}
+      BACKOFFICE_USER_ID: ${BACKOFFICE_USER_ID:-}
+      BACKOFFICE_PASSWORD: ${BACKOFFICE_PASSWORD:-}
+      BACKOFFICE_ENCRYPTION_KEY: ${BACKOFFICE_ENCRYPTION_KEY:-}
+      BACKOFFICE_CATEGORY: ${BACKOFFICE_CATEGORY:-PEKYC}
+      BACKOFFICE_ENTITY_ID: ${BACKOFFICE_ENTITY_ID:-eKYC_P9}
+      BACKOFFICE_ENTITY_NAME: ${BACKOFFICE_ENTITY_NAME:-PhillipCapital (India) Pvt. Ltd}
+      BACKOFFICE_BRANCH: ${BACKOFFICE_BRANCH:-RSSL0022947}
+      BACKOFFICE_NSDL_DP_ID: ${BACKOFFICE_NSDL_DP_ID:-IN302164}
+      BACKOFFICE_NSDL_DP_NAME: ${BACKOFFICE_NSDL_DP_NAME:-PhillipCapital (India) Pvt. Ltd}
+      BACKOFFICE_CONNECT_TIMEOUT_MS: ${BACKOFFICE_CONNECT_TIMEOUT_MS:-30000}
+      BACKOFFICE_READ_TIMEOUT_MS: ${BACKOFFICE_READ_TIMEOUT_MS:-60000}
+      MAIL_FROM: ${MAIL_FROM:-}
+      MAIL_SMTP_HOST: ${MAIL_SMTP_HOST:-10.204.6.96}
+      MAIL_SMTP_PORT: ${MAIL_SMTP_PORT:-25}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ekyc_documents:/data/ekyc_documents
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      flyway:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:8080/admin/api/v1/health >/dev/null",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+
+  flyway:
+    image: mgawade04/p9ekyc-flyway:latest
+    container_name: p9ekyc-flyway
+    restart: "no"
+    env_file:
+      - .env
+    environment:
+      FLYWAY_URL: ${DB_URL}
+      FLYWAY_USER: ${DB_USERNAME}
+      FLYWAY_PASSWORD: ${DB_PASSWORD}
+    command: ["migrate"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:15-alpine
+    container_name: p9ekyc-db
+    restart: always
+    ports:
+      - "5432:5432"
+    env_file:
+      - .env
+    environment:
+      <<: *timezone
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME} -d ${DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio
+    container_name: p9ekyc-minio
+    restart: always
+    environment:
+      - MINIO_ROOT_USER=${PROD_S3_KEY}
+      - MINIO_ROOT_PASSWORD=${PROD_S3_SECRET}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # HashiCorp Vault — DEV MODE (in-memory, auto-unsealed, root token). Test/first-pass
+  # only: secrets are wiped on restart and reseeded by vault-init on each `up`.
+  # For prod, switch to file/raft storage + init/unseal. Joins the default
+  # p9ekyc-network, so backends reach it at http://vault:8200.
+  vault:
+    image: hashicorp/vault:1.17
+    container_name: p9ekyc-vault
+    restart: always
+    expose:
+      - "8200"
+    cap_add:
+      - IPC_LOCK
+    environment:
+      <<: *timezone
+      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_TOKEN:-root}
+      VAULT_DEV_LISTEN_ADDRESS: "0.0.0.0:8200"
+      VAULT_ADDR: "http://127.0.0.1:8200"     # for the CLI/healthcheck INSIDE this container
+    command: vault server -dev
+    volumes:
+      - vault_data:/vault/file                # unused in -dev (in-memory); kept for prod switch
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+    healthcheck:
+      test: ["CMD", "vault", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 512M }
+        reservations: { cpus: "0.25", memory: 256M }
+
+  # One-shot: waits for Vault, enables KV v2 at secret/, seeds secret/common|client|admin
+  # from .env. Runs on every `up` (needed because -dev loses data on restart).
+  vault-init:
+    image: hashicorp/vault:1.17
+    container_name: p9ekyc-vault-init
+    restart: "no"
+    depends_on:
+      vault:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      VAULT_ADDR: ${VAULT_ADDR:-http://vault:8200}   # reach the vault SERVICE
+      VAULT_TOKEN: ${VAULT_TOKEN:-root}
+    entrypoint: ["/bin/sh", "/init-vault.sh"]
+    volumes:
+      - ./vault/init-vault.sh:/init-vault.sh:ro
+      - ./.env:/init.env:ro                    # parsed for KEY=VALUE + section markers
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 128M }
+        reservations: { cpus: "0.10", memory: 64M }
+
+volumes:
+  pgdata:
+  minio_data:
+  nsdl_jks:
+  ekyc_documents:
+  vault_data:
+
+networks:
+  default:
+    name: p9ekyc-network
