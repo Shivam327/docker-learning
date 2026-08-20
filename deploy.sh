@@ -3173,7 +3173,7 @@ menu_toolbox() {
             cats+=(minio); names+=("MinIO"); hints+=("buckets · objects · mirror · empty/remove")
         fi
         if grep -qiE 'nginx' "$cf" 2>/dev/null; then
-            cats+=(nginx); names+=("Nginx"); hints+=("test · reload")
+            cats+=(nginx); names+=("Nginx"); hints+=("test · reload · access/error log parser")
         fi
         if grep -qiE 'vault|VAULT_ADDR' "$cf" 2>/dev/null; then
             cats+=(vault); names+=("Vault"); hints+=("status · unseal/seal · secrets · audit")
