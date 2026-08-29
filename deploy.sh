@@ -107,8 +107,12 @@ ui_item()  {   # <n> "<label>" ["<hint>"]
     local hint=""; [[ "$UI_HINTS" == "on" ]] && hint="${3:-}"
     printf "  ${C_GREEN}%2s)${C_RESET} %-${UI_LABEL_W}s ${C_DIM}%s${C_RESET}\n" "$1" "$2" "$hint"
 }
-ui_back()  { printf "  ${C_GREEN}%2s)${C_RESET} ${C_DIM}%s${C_RESET}\n" "0" "Back"; }
-ui_ask()   { read -rp "$(echo -e "${C_BOLD}> ${C_RESET}")" OPT; }
+ui_back()  { printf "  ${C_GREEN}%2s)${C_RESET} ${C_DIM}%s${C_RESET}\n" "0" "Back"
+             printf "  ${C_GREEN}%2s)${C_RESET} ${C_DIM}%s${C_RESET}\n" "m" "Main menu"; }
+# Read a menu choice. Typing 'm' jumps straight to the main menu: set JUMP_HOME
+# (each submenu loop checks it at the top and returns, unwinding to main) and
+# behave like '0' so the current menu's `0) return` fires cleanly.
+ui_ask()   { read -rp "$(echo -e "${C_BOLD}> ${C_RESET}")" OPT; [[ "$OPT" =~ ^[mM]$ ]] && { JUMP_HOME=1; OPT=0; }; }
 # =============================================================================
 
 # ==== Message kit — single source of truth for all operation output ==========
@@ -490,10 +494,25 @@ is_vault_service() {
     local svc="$1"
     local name; name=$(get_container_name "$svc")
     [[ -z "$name" ]] && return 1
-    docker exec "$name" printenv VAULT_ADDR >/dev/null 2>&1
+    # Must have the vault BINARY — not just VAULT_ADDR in env. The backend/
+    # admin-backend containers also set VAULT_ADDR (they talk to Vault), so an
+    # env-only check would resolve to a Java container and `docker exec … vault`
+    # would fail with "executable not found in $PATH".
+    docker exec "$name" sh -c 'command -v vault' >/dev/null 2>&1
 }
 
 find_vault_service() {
+    local s
+    # 1) Prefer the service literally named 'vault' (the server), verified to have
+    #    the binary. Avoids probing Java backends that merely set VAULT_ADDR.
+    while IFS= read -r s; do
+        [[ "$s" == "vault" ]] && is_vault_service "$s" && { echo "$s"; return; }
+    done < <(get_services)
+    # 2) Any vault-ish service EXCEPT the one-shot 'vault-init' (which exits).
+    while IFS= read -r s; do
+        [[ "$s" == *vault* && "$s" != *init* ]] && is_vault_service "$s" && { echo "$s"; return; }
+    done < <(get_services)
+    # 3) Last resort: any running service that actually has the vault binary.
     while IFS= read -r s; do
         [[ -n "$s" ]] && is_vault_service "$s" && { echo "$s"; return; }
     done < <(get_services)
@@ -850,6 +869,7 @@ connectivity_list_targets() {
 
 menu_connectivity() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "CONNECTIVITY CHECK"
         ui_blurb "Tests DNS + TCP (+ HTTPS if a path given) to hosts you list ($TARGETS_FILE)."
@@ -873,6 +893,7 @@ menu_connectivity() {
 
 menu_setup() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "SETUP & DIAGNOSTICS"
         ui_blurb "Run before deploying, or when something's off. Item 5 sets network mode + label."
@@ -932,19 +953,172 @@ record_deployed_version() {
     audit "DEPLOY" "tag=$tag action=$note"
 }
 
-get_version_for_deploy() {
+# Last semver tag recorded for this ENVIRONMENT (may be empty). Same source as
+# the version history used by promote/rollback.
+_last_version() {
     local hist; hist=$(version_history_file)
-    local last=""
-    [[ -f "$hist" ]] && last=$(awk -F'\t' -v env="$ENVIRONMENT" '$2==env {t=$3} END{print t}' "$hist")
-    local suggested; suggested=$(get_next_version)
-    info "Last deployed to $ENVIRONMENT: ${last:-<none recorded yet>}"
-    read -rp "Version to deploy [suggested: $suggested]: " VERSION
-    VERSION="${VERSION:-$suggested}"
-    if [[ "$VERSION" == "latest" ]]; then
-        warn "'latest' is a moving target — if anything gets pushed as 'latest' later,"
-        warn "you lose the ability to redeploy exactly what's running right now."
-        confirm "Use 'latest' anyway?" || return 1
+    [[ -f "$hist" ]] && awk -F'\t' -v env="$ENVIRONMENT" '$2==env {t=$3} END{print t}' "$hist"
+}
+
+# Bump a semver string. $1=vX.Y.Z (v optional) $2=major|minor|patch.
+# Echoes the bumped version (preserving a leading v); empty if $1 isn't semver.
+_bump_semver() {
+    local v="$1" part="$2" pfx="" MA MI PA
+    [[ "$v" == v* ]] && pfx="v"
+    if [[ "$v" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        MA=${BASH_REMATCH[1]}; MI=${BASH_REMATCH[2]}; PA=${BASH_REMATCH[3]}
+        case "$part" in
+            major) MA=$((MA + 1)); MI=0; PA=0 ;;
+            minor) MI=$((MI + 1)); PA=0 ;;
+            patch) PA=$((PA + 1)) ;;
+        esac
+        echo "${pfx}${MA}.${MI}.${PA}"
     fi
+}
+
+# Interactive semver chooser — the SINGLE source of the version for build, push,
+# deploy and release. Removes free-typing/`latest` traps: you pick the bump LEVEL
+# (which only a human can judge) and the tool computes the exact tag from the last
+# one, so build and deploy always agree on the same tag. Sets global VERSION.
+pick_version() {
+    local last; last=$(_last_version)
+
+    # First release for this env: recommend v1.0.0 (not a bump of nothing).
+    if [[ -z "$last" ]]; then
+        info "No version recorded for $ENVIRONMENT yet — this is the FIRST release."
+        echo "  1) v1.0.0   first release            [default]"
+        echo "  2) custom   type your own"
+        local c; read -rp "> " c
+        case "${c:-1}" in
+            1|"") VERSION="v1.0.0" ;;
+            2)    read -rp "Custom version tag: " VERSION; VERSION=$(echo "$VERSION" | xargs) ;;
+            *)    error "Invalid choice."; return 1 ;;
+        esac
+        [[ -z "$VERSION" ]] && { error "A version is required."; return 1; }
+        info "Selected version: $VERSION"; return 0
+    fi
+
+    local vp vmin vmaj; vp=$(_bump_semver "$last" patch); vmin=$(_bump_semver "$last" minor); vmaj=$(_bump_semver "$last" major)
+    # If the last tag isn't semver, fall back to a plain prompt (default = reuse last).
+    if [[ -z "$vp" ]]; then
+        warn "Last tag '$last' is not semver — enter a version manually."
+        read -rp "Version tag [$last]: " VERSION; VERSION="${VERSION:-$last}"
+        [[ -z "$VERSION" ]] && { error "A version is required."; return 1; }
+        return 0
+    fi
+
+    info "Last deployed to $ENVIRONMENT: $last"
+    echo "  1) patch  -> $vp   bug fix (no schema/contract change)   [default]"
+    echo "  2) minor  -> $vmin   new feature (backward-compatible)"
+    echo "  3) major  -> $vmaj   breaking change"
+    echo "  4) custom -> type your own"
+    local c; read -rp "> " c
+    case "${c:-1}" in
+        1|"") VERSION="$vp"  ;;
+        2)    VERSION="$vmin" ;;
+        3)    VERSION="$vmaj" ;;
+        4)    read -rp "Custom version tag: " VERSION; VERSION=$(echo "$VERSION" | xargs)
+              [[ -z "$VERSION" ]] && { error "A version is required."; return 1; }
+              if [[ "$VERSION" == "latest" ]]; then
+                  warn "'latest' is a moving target — you lose exact redeploy/rollback."
+                  confirm "Use 'latest' anyway?" || return 1
+              fi ;;
+        *)    error "Invalid choice."; return 1 ;;
+    esac
+    info "Selected version: $VERSION"
+    return 0
+}
+
+# Deploy/release entry point — kept for compatibility; local deploy/update use
+# the last continuous build tag, prod release uses promote_to_release (below).
+get_version_for_deploy() { pick_version; }
+
+# ============================================================================
+# Release pipeline: UAT (continuous) -> PROD (semver, promote build-once)
+#
+#   UAT daily work  : build/deploy auto-tag as <env>-<N> (uat-1, uat-2, …) —
+#                     no prompt, N auto-increments per environment.
+#   PROD release    : promote a TESTED uat-N image to a real semver (vX.Y.Z) by
+#                     retagging the exact image (docker tag, NO rebuild), pushing
+#                     it, then rolling it out. Prod runs what UAT tested.
+# ============================================================================
+_build_seq_file() { echo "$PROJECT_DIR/.deploy-build.seq"; }
+# Continuous-tag prefix from the ENVIRONMENT label (lowercased, safe chars).
+_build_prefix()  { local p; p=$(echo "$ENVIRONMENT" | tr '[:upper:] ' '[:lower:]-' | tr -cd 'a-z0-9-'); echo "${p:-build}"; }
+
+# Increment the per-env build counter and set VERSION=<prefix>-<N>. No prompt.
+bump_build_tag() {
+    local f n pfx; f=$(_build_seq_file); pfx=$(_build_prefix); touch "$f" 2>/dev/null
+    n=$(awk -F'\t' -v e="$pfx" '$1==e{v=$2} END{print v+0}' "$f")
+    n=$((n + 1))
+    awk -F'\t' -v e="$pfx" -v n="$n" 'BEGIN{OFS="\t"} $1==e{next} {print} END{print e,n}' "$f" > "$f.tmp" 2>/dev/null && mv "$f.tmp" "$f"
+    VERSION="${pfx}-${n}"
+    info "Continuous build tag: $VERSION"
+}
+
+# Set VERSION to the last continuous build tag for this env (no increment).
+last_build_tag() {
+    local f n pfx; f=$(_build_seq_file); pfx=$(_build_prefix)
+    n=$(awk -F'\t' -v e="$pfx" '$1==e{v=$2} END{print v+0}' "$f" 2>/dev/null)
+    [[ "${n:-0}" -ge 1 ]] || { error "No build yet for '$ENVIRONMENT' — run Build & push first."; return 1; }
+    VERSION="${pfx}-${n}"
+}
+
+# Local deploy/update: default to the last build tag, but let the user pick an
+# older one. Sets VERSION. Enter = newest.
+pick_run_tag() {
+    local pfx; pfx=$(_build_prefix)
+    local tags; tags=$(docker images --format '{{.Tag}}' 2>/dev/null | grep -E "^${pfx}-[0-9]+$" | sort -t- -k2 -n -u)
+    [[ -z "$tags" ]] && { last_build_tag; return; }   # fall back to counter if no local images
+    local arr=() t; while IFS= read -r t; do arr+=("$t"); done <<< "$tags"
+    local newest="${arr[-1]}"
+    info "Local builds for $ENVIRONMENT: ${arr[*]}"
+    read -rp "Tag to run [$newest]: " VERSION; VERSION="${VERSION:-$newest}"
+}
+
+# Pick a tested source build tag to promote (newest first; default newest).
+pick_source_build_tag() {
+    local pfx; pfx=$(_build_prefix)
+    local tags; tags=$(docker images --format '{{.Tag}}' 2>/dev/null | grep -E "^${pfx}-[0-9]+$" | sort -t- -k2 -n -u)
+    [[ -z "$tags" ]] && { error "No local build images tagged '${pfx}-N' to promote. Build & push on UAT first." >&2; return 1; }
+    local arr=() t; while IFS= read -r t; do arr+=("$t"); done <<< "$tags"
+    echo "Tested builds to promote (newest first):" >&2
+    local i n=${#arr[@]}
+    for ((i=n-1; i>=0; i--)); do printf "  %d) %s\n" $((n-i)) "${arr[$i]}" >&2; done
+    local sel; read -rp "Pick source build [1 = newest]: " sel </dev/tty; sel="${sel:-1}"
+    [[ "$sel" =~ ^[0-9]+$ ]] && (( sel>=1 && sel<=n )) || { error "Invalid selection." >&2; return 1; }
+    echo "${arr[$((n-sel))]}"
+}
+
+# Promote a tested uat-N image to a semver and push it (build once, no rebuild).
+# Retags every app image base:<src> -> base:<tgt> locally, then pushes <tgt> so
+# registry-transport servers can pull it (bundle tiers use the local images).
+# Sets VERSION=<tgt> for the release loop. Returns 1 on failure/abort.
+promote_to_release() {
+    local src; src=$(pick_source_build_tag) || return 1
+    pick_version || return 1
+    local tgt="$VERSION"
+    [[ "$src" == "$tgt" ]] && { error "Source and target tags are identical ($src)."; return 1; }
+    step "Promote $src -> $tgt  (retag the tested image; no rebuild)"
+    local svcs=() svc ref base ok=0
+    while IFS= read -r svc; do
+        [[ -z "$svc" ]] && continue
+        ref=$(get_service_image "$svc"); [[ -z "$ref" ]] && continue
+        base="${ref%%:*}"
+        if docker image inspect "$base:$src" >/dev/null 2>&1; then
+            if docker tag "$base:$src" "$base:$tgt"; then substep "$base:$src -> :$tgt"; svcs+=("$svc"); ok=$((ok + 1)); fi
+        else
+            substep "skip $svc — $base:$src not present locally"
+        fi
+    done < <(get_services)
+    [[ $ok -eq 0 ]] && { error "No local images tagged '$src' to promote."; return 1; }
+    step "Pushing $tgt to registry (so servers can pull the promoted image)"
+    VERSION="$tgt"
+    push_built_services "${svcs[@]}" || warn "Push had failures — registry-transport servers may not pull $tgt (bundle tiers still work from local images)."
+    VERSION="$tgt"
+    record_deployed_version "$tgt" "promote(from $src)"
+    success "Promoted $src -> $tgt"
+    return 0
 }
 
 use_dev_compose_for_build() {
@@ -1049,7 +1223,7 @@ push_services() {
     use_dev_compose_for_build || return 1
     local sel=(); mapfile -t sel < <(pick_services) || { restore_compose_context; return 1; }
     [[ ${#sel[@]} -eq 0 ]] && { error "Nothing selected."; restore_compose_context; return 1; }
-    get_version
+    last_build_tag || { restore_compose_context; return 1; }
     open_run_log "push"
     op_start "PUSH"
     kv "tag" "$VERSION"; kv "services" "${sel[*]}"
@@ -1106,7 +1280,7 @@ build_all() {
     if [[ ${#svcs[@]} -eq 0 ]]; then
         local s; while IFS= read -r s; do [[ -n "$s" ]] && svcs+=("$s"); done < <(get_services)
     fi
-    get_version
+    bump_build_tag
     local own_log=0
     [[ -z "$RUN_LOG" ]] && { open_run_log "build"; own_log=1; }
     logboth "Building ${#svcs[@]} service(s) (tag: $VERSION) from $COMPOSE_FILE"
@@ -1221,7 +1395,7 @@ build_and_deploy() {
     ensure_dev_for_combo || return 1
     local sel=(); mapfile -t sel < <(pick_services) || return 1
     [[ ${#sel[@]} -eq 0 ]] && { error "Nothing selected."; return 1; }
-    get_version
+    bump_build_tag
     op_start "BUILD & DEPLOY"
     kv "tag" "$VERSION"; kv "services" "${sel[*]}"
     step "Building images..."
@@ -1267,11 +1441,13 @@ show_build_contexts() {
 
 menu_build() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "BUILD & PUSH IMAGES ($ENVIRONMENT)"
-        ui_blurb "Builds from docker-compose.dev.yml (open network only). Each action prompts for services — Enter = all."
-        ui_item 1 "Build"           "build service(s) (Enter = all)"
-        ui_item 2 "Push"            "push already-built image(s), no rebuild"
+        ui_blurb "Builds from docker-compose.dev.yml (open network only). Each action prompts for services — Enter = all." \
+                 "Auto-tags each build as ${ENVIRONMENT,,}-N (continuous); promote to a semver at Release to servers."
+        ui_item 1 "Build"           "build service(s), auto tag <env>-N (Enter = all)"
+        ui_item 2 "Push"            "push last-built image(s), no rebuild"
         ui_item 3 "Build & push"    "build then push (logged)"
         ui_item 4 "Build & deploy"  "build then start (open-network inner loop)"
         ui_item 5 "Show build contexts" "verify folders before building"
@@ -1601,6 +1777,7 @@ show_version_history() {
 
 menu_release() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "VERSIONS — THIS HOST ($ENVIRONMENT)"
         ui_blurb "Avoids the 'latest' trap: every deploy gets a real version and is recorded, so you can revert."
@@ -1624,7 +1801,7 @@ menu_release() {
 
 push_images() {
     require_project
-    get_version
+    last_build_tag || return 1
     local targets=(); while IFS= read -r t; do targets+=("$t"); done < <(resolve_push_targets)
     info "Push target(s): ${targets[*]}"
 
@@ -1932,6 +2109,7 @@ transfer_guide() {
 
 menu_registry() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "REGISTRY ($ENVIRONMENT) — push target: ${PUSH_TARGET:-mode default}"
         ui_blurb "open -> Docker Hub, private -> internal registry. Air-gapped: bundle -> SFTP -> import (8)."
@@ -2232,6 +2410,7 @@ env_vault_check() {
 
 menu_env() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "ENVIRONMENT (.env) ($ENVIRONMENT)"
         ui_blurb "Acts on the active env file: $ENV_FILE"
@@ -2287,7 +2466,7 @@ deploy() {
     env_preflight || return 1
     local svcs=(); mapfile -t svcs < <(pick_services) || return 1
     [[ ${#svcs[@]} -eq 0 ]] && { error "Nothing selected."; return 1; }
-    get_version_for_deploy || return 1
+    pick_run_tag || return 1
     op_start "DEPLOY"
     kv "tag" "$VERSION"; kv "services" "${svcs[*]}"; kv "source" "local image (no pull)"
     step "Starting containers (up -d)..."
@@ -2312,7 +2491,7 @@ update_stack() {
     env_preflight || return 1
     local svcs=(); mapfile -t svcs < <(pick_services) || return 1
     [[ ${#svcs[@]} -eq 0 ]] && { error "Nothing selected."; return 1; }
-    get_version_for_deploy || return 1
+    pick_run_tag || return 1
     pull_source_check
     docker_login_check
     op_start "UPDATE"
@@ -2384,6 +2563,32 @@ health_check() {
     echo ""
     local bad; bad=$(dc ps --format '{{.Name}} {{.Status}}' 2>/dev/null | grep -viE 'up|running' || true)
     [[ -n "$bad" ]] && { warn "Not healthy/running:"; echo "$bad"; } || success "All containers appear up."
+}
+
+# Health scan of THIS project's containers — surfaces problems 'up' status hides:
+# restart-loops, unhealthy healthchecks, OOM-kills, non-running state.
+container_health_scan() {
+    require_project
+    op_start "CONTAINER HEALTH SCAN"
+    local id name restarts health status oom flags bad=0
+    while IFS= read -r id; do
+        [[ -z "$id" ]] && continue
+        name=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##')
+        restarts=$(docker inspect -f '{{.RestartCount}}' "$id" 2>/dev/null)
+        health=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}' "$id" 2>/dev/null)
+        status=$(docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null)
+        oom=$(docker inspect -f '{{.State.OOMKilled}}' "$id" 2>/dev/null)
+        flags=""
+        [[ "$health" == "unhealthy" ]] && flags+=" UNHEALTHY"
+        [[ "$oom" == "true" ]] && flags+=" OOMKilled"
+        [[ "${restarts:-0}" =~ ^[0-9]+$ && "${restarts:-0}" -ge 3 ]] && flags+=" restarts=$restarts"
+        [[ "$status" != "running" ]] && flags+=" $status"
+        if [[ -n "$flags" ]]; then printf "  ${C_RED}%-24s${C_RESET}%s\n" "$name" "$flags"; bad=$((bad + 1))
+        else printf "  ${C_GREEN}%-24s${C_RESET} ok (restarts=%s, health=%s)\n" "$name" "${restarts:-0}" "$health"; fi
+    done < <(dc ps -q 2>/dev/null)
+    echo ""
+    [[ $bad -gt 0 ]] && warn "$bad container(s) need attention (logs: Monitor > Live logs)." || success "All containers healthy."
+    op_done "CONTAINER HEALTH SCAN" 0
 }
 
 shell_into_container() {
@@ -2550,11 +2755,16 @@ pg_sql() {   # feed SQL/meta-commands via stdin (uses container's own creds)
 $1
 SQL
 }
+# Scrollable pager for long result sets — the menu / web terminal can't scroll,
+# so big psql outputs got cut off. Interactive tty -> less (space/arrows to
+# scroll, q to quit); captured/non-tty -> plain cat. -F passes short output
+# straight through, -X leaves it on screen after quitting.
+page() { if [[ -t 1 ]] && command -v less >/dev/null 2>&1; then less -FRX; else cat; fi; }
 pg_reload()  { pg_sql "SELECT pg_reload_conf();" && { success "Reloaded postgresql.conf + pg_hba.conf."; audit "PG-RELOAD" "pg_reload_conf"; }; }
 pg_shell()   { local n; n=$(_pg_name) || return 1; info "psql shell (\\q to quit)"; docker exec -it "$n" sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'; }
-pg_list_dbs(){ pg_sql "SELECT datname FROM pg_database WHERE datistemplate=false ORDER BY 1;"; }
-pg_conns()   { pg_sql "SELECT pid, usename, application_name, client_addr, state FROM pg_stat_activity ORDER BY state;"; }
-pg_sizes()   { pg_sql "SELECT datname, pg_size_pretty(pg_database_size(datname)) AS size FROM pg_database WHERE datistemplate=false ORDER BY 2 DESC;"; }
+pg_list_dbs(){ pg_sql "SELECT datname FROM pg_database WHERE datistemplate=false ORDER BY 1;" | page; }
+pg_conns()   { pg_sql "SELECT pid, usename, application_name, client_addr, state FROM pg_stat_activity ORDER BY state;" | page; }
+pg_sizes()   { pg_sql "SELECT datname, pg_size_pretty(pg_database_size(datname)) AS size FROM pg_database WHERE datistemplate=false ORDER BY 2 DESC;" | page; }
 
 # Top tables by total on-disk size (table + its indexes + toast), current DB.
 pg_table_sizes() {
@@ -2565,7 +2775,7 @@ pg_table_sizes() {
             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog','information_schema')
             ORDER BY pg_total_relation_size(c.oid) DESC
-            LIMIT 25;"
+            LIMIT 25;" | page
 }
 
 # Active (non-idle) queries, longest first — the "what's hammering the DB" view.
@@ -2576,7 +2786,7 @@ pg_long_queries() {
             FROM pg_stat_activity
             WHERE state <> 'idle' AND query_start IS NOT NULL
               AND pid <> pg_backend_pid()
-            ORDER BY secs DESC NULLS LAST;"
+            ORDER BY secs DESC NULLS LAST;" | page
 }
 
 # Terminate a chosen backend (rolls back its transaction). Lists first, then asks.
@@ -2598,7 +2808,62 @@ pg_locks() {
                    left(regexp_replace(a.query, '\s+', ' ', 'g'), 70) AS blocked_query
             FROM pg_stat_activity a
             WHERE cardinality(pg_blocking_pids(a.pid)) > 0
-            ORDER BY a.pid;"
+            ORDER BY a.pid;" | page
+}
+
+# Connection overview by db/state — the "why so many connections" view.
+pg_conn_summary() {
+    pg_sql "SELECT datname, state, count(*) AS conns
+            FROM pg_stat_activity
+            WHERE backend_type = 'client backend'
+            GROUP BY datname, state ORDER BY conns DESC;" | page
+}
+
+# Bulk-terminate client connections — fixes 'too many connections'. Pick a class
+# (idle / idle-in-transaction / all-but-me) and optionally one database.
+pg_kill_conns() {
+    require_project
+    echo "Current client connections:"; pg_conn_summary; echo ""
+    echo "Terminate which connections?"
+    echo "  1) Idle only              (safe: not running anything)"
+    echo "  2) Idle in transaction    (holding transactions open)"
+    echo "  3) ALL client connections (except this session)"
+    echo "  0) Cancel"
+    local sel; read -rp "> " sel
+    local where
+    case "$sel" in
+        1) where="AND state = 'idle'" ;;
+        2) where="AND state IN ('idle in transaction','idle in transaction (aborted)')" ;;
+        3) where="" ;;
+        *) info "Cancelled."; return ;;
+    esac
+    local db; read -rp "Limit to one database (blank = all): " db; db=$(echo "$db" | xargs)
+    [[ -n "$db" && ! "$db" =~ ^[A-Za-z0-9_-]+$ ]] && { error "Invalid database name."; return 1; }
+    local dbclause=""; [[ -n "$db" ]] && dbclause="AND datname = '$db'"
+    warn "Terminates matching connections — their in-flight transactions roll back."
+    confirm "Proceed (class $sel, db ${db:-all})?" || { info "Aborted."; return; }
+    pg_sql "SELECT count(*) AS terminated FROM (
+              SELECT pg_terminate_backend(pid)
+              FROM pg_stat_activity
+              WHERE pid <> pg_backend_pid()
+                AND backend_type = 'client backend'
+                $where $dbclause
+            ) t;" \
+        && { success "Done. Re-check with Active connections."; audit "PG-KILL-CONNS" "class=$sel db=${db:-all}"; }
+}
+
+# Connection pressure: current connections vs max_connections (% gauge) + per-db.
+# See 'near the limit' before it starts refusing connections.
+pg_conn_pressure() {
+    pg_sql "SELECT (SELECT count(*) FROM pg_stat_activity)              AS used,
+                   current_setting('max_connections')::int              AS max,
+                   round(100.0 * (SELECT count(*) FROM pg_stat_activity)
+                         / current_setting('max_connections')::int, 1)  AS pct_used,
+                   current_setting('superuser_reserved_connections')     AS reserved;"
+    echo ""
+    pg_sql "SELECT datname, count(*) AS conns
+            FROM pg_stat_activity WHERE datname IS NOT NULL
+            GROUP BY 1 ORDER BY 2 DESC;" | page
 }
 
 # --- MinIO helpers (via a throwaway minio/mc container on the same network) ---
@@ -2723,7 +2988,22 @@ nginx_test()   { local n; n=$(_nginx_name) || return 1; docker exec "$n" nginx -
 # Splitting on the double-quote gives stable fields regardless of spaces inside
 # request/UA, so this stays mawk-safe (no gawk-only 3-arg match needed):
 #   $2=request  $3=" status bytes "  $12=urt  $14=host  $16=xff  $1 -> remote_addr
-NGINX_LOG_DIR="nginx/logs"   # host mount from compose (./nginx/logs:/var/log/nginx)
+NGINX_LOG_DIR="nginx/logs"   # fallback host mount (./nginx/logs:/var/log/nginx)
+
+# Resolve the ACTUAL host dir bound to the nginx container's /var/log/nginx by
+# reading the compose mount — so this works wherever the project lives and
+# whatever path you mount (e.g. ./nginx/logs, /var/log/p9ekyc, …). Relative
+# host paths (./x, x) are resolved under PROJECT_DIR. Falls back to nginx/logs.
+_nginx_hostlog_dir() {
+    local hp
+    hp=$(grep -hoE '[^[:space:]"'\''-]+:/var/log/nginx(:ro|:rw)?' "$COMPOSE_FILE" 2>/dev/null | head -n1 | sed -E 's#:/var/log/nginx.*$##')
+    [[ -z "$hp" ]] && hp="$NGINX_LOG_DIR"
+    case "$hp" in
+        /*)  echo "$hp" ;;                        # absolute host path
+        ./*) echo "$PROJECT_DIR/${hp#./}" ;;      # relative to the project
+        *)   echo "$PROJECT_DIR/$hp" ;;
+    esac
+}
 
 # Resolve the access/error log basename. Logs are named ${DOMAIN_NAME}.access.log
 # / ${DOMAIN_NAME}.error.log — so we resolve the domain from .env, and if that
@@ -2731,7 +3011,7 @@ NGINX_LOG_DIR="nginx/logs"   # host mount from compose (./nginx/logs:/var/log/ng
 # (handles multi-domain / unknown DOMAIN_NAME). $1 = access|error. Prints the
 # resolved HOST path, or empty (+return 1) if none found on the host mount.
 _nginx_log_host_path() {
-    local kind="${1:-access}" dir="$PROJECT_DIR/$NGINX_LOG_DIR" dom f
+    local kind="${1:-access}" dir dom f; dir=$(_nginx_hostlog_dir)
     [[ -d "$dir" ]] || return 1
     dom=$(_env_val DOMAIN_NAME "$ENV_FILE" 2>/dev/null)
     [[ -n "$dom" && -f "$dir/$dom.$kind.log" ]] && { echo "$dir/$dom.$kind.log"; return 0; }
@@ -2814,6 +3094,76 @@ nginx_log_errors() {
         END{ printf "  error=%d  crit=%d  alert=%d  emerg=%d\n", e,c,a,m }'
     op_done "NGINX LOG — RECENT ERRORS" 0
 }
+
+# Rotate & archive nginx's host log files — compose does NOT rotate app-written
+# files (only container stdout). Archives each *.log to .deploy-data/logs/nginx
+# (gzip), keeps the last N, then `nginx -s reopen` so it writes to fresh files.
+# Self-contained (no host logrotate/cron); run on demand or from any cron.
+NGINX_LOG_KEEP="${NGINX_LOG_KEEP:-14}"
+nginx_log_rotate() {
+    require_project
+    local dir; dir=$(_nginx_hostlog_dir)
+    [[ -d "$dir" ]] || { error "No nginx log dir on host ($dir) — logs may be inside the container only."; return 1; }
+    local arch="$PROJECT_DIR/.deploy-data/logs/nginx"; mkdir -p "$arch"
+    op_start "ROTATE NGINX LOGS"
+    kv "from" "$dir"; kv "archive" "$arch"; kv "keep" "$NGINX_LOG_KEEP per log"
+    local f base ts n=0; ts=$(date +%Y%m%d_%H%M%S)
+    shopt -s nullglob
+    for f in "$dir"/*.log; do
+        [[ -s "$f" ]] || continue                                  # skip empty
+        base=$(basename "$f"); base="${base%.log}"
+        if gzip -c "$f" > "$arch/${base}-${ts}.log.gz" 2>/dev/null; then
+            : > "$f"                                                # truncate in place (fd kept; reopen resets offset)
+            substep "archived ${base}.log -> ${base}-${ts}.log.gz"
+            prune_keep "$arch" "${base}-*.log.gz" "nginx ${base} archive"
+            n=$((n + 1))
+        else
+            warn "could not archive $(basename "$f") — skipped"
+        fi
+    done
+    shopt -u nullglob
+    [[ $n -eq 0 ]] && { note "no non-empty *.log to rotate"; op_done "ROTATE NGINX LOGS" 0; return; }
+    local cn; if cn=$(_nginx_name 2>/dev/null) && docker exec "$cn" nginx -s reopen 2>/dev/null; then
+        substep "nginx reopened its log files (fresh handles)"
+    else
+        warn "could not signal nginx reopen — restart nginx so it stops writing to the truncated file."
+    fi
+    success "Rotated $n nginx log file(s); kept last $NGINX_LOG_KEEP each."
+    audit "NGINX-LOG-ROTATE" "count=$n keep=$NGINX_LOG_KEEP"
+    op_done "ROTATE NGINX LOGS" 0
+}
+
+# Generate a host logrotate config PRE-FILLED with this project's real nginx log
+# path (resolved from the compose mount) — no manual path editing. For hosts that
+# prefer OS-level automation over the in-tool rotator.
+nginx_logrotate_gen() {
+    require_project
+    local dir; dir=$(_nginx_hostlog_dir)
+    local out="$PROJECT_DIR/.deploy-data/p9ekyc-nginx.logrotate"; mkdir -p "$(dirname "$out")"
+    cat > "$out" <<EOF
+# Auto-generated by deploy.sh for project root: $PROJECT_DIR
+$dir/*.log {
+    daily
+    maxsize 50M
+    rotate 30
+    missingok
+    notifempty
+    compress
+    delaycompress
+    dateext
+    dateformat -%Y%m%d
+    copytruncate
+}
+EOF
+    op_start "NGINX LOGROTATE CONFIG"
+    kv "log path" "$dir"
+    kv "written"  "$out"
+    note "install on this host:"
+    echo "    sudo cp '$out' /etc/logrotate.d/p9ekyc-nginx"
+    echo "    sudo logrotate -d /etc/logrotate.d/p9ekyc-nginx    # dry run"
+    note "use EITHER this OR the in-tool rotator on a host — not both."
+    op_done "NGINX LOGROTATE CONFIG" 0
+}
 nginx_reload() {
     local n; n=$(_nginx_name) || return 1
     if docker exec "$n" nginx -t; then
@@ -2886,12 +3236,49 @@ vault_secrets_list() {
     docker exec -e VAULT_TOKEN="$token" "$n" vault secrets list
 }
 
-# List keys under a KV path.
+# --- Vault path browser: list & select instead of typing paths --------------
+# Child entries under a KV path (strips the "Keys/----" header), one per line.
+_vault_ls() { docker exec -e VAULT_TOKEN="$2" "$1" vault kv list "$3" 2>/dev/null | awk 'NR>2 && NF'; }
+
+# Browse the KV tree and pick a path — like the service picker, no typing.
+# $1=container $2=token [$3=start, default "secret"]. Prints the chosen path.
+# number = open/select · u = up · . = use current path · 0 = cancel.
+vault_pick_path() {
+    local n="$1" token="$2" cur="${3:-secret}"
+    while true; do
+        local entries=() e
+        while IFS= read -r e; do [[ -n "$e" ]] && entries+=("$e"); done < <(_vault_ls "$n" "$token" "$cur")
+        echo "" >&2; echo "Vault path: ${cur}/" >&2
+        [[ ${#entries[@]} -eq 0 ]] && { echo "$cur"; return 0; }        # leaf -> select it
+        local i=1; for e in "${entries[@]}"; do printf "  %2d) %s\n" "$i" "$e" >&2; i=$((i + 1)); done
+        echo "   u) up     .) use this path     0) cancel" >&2
+        local sel; read -rp "Select: " sel </dev/tty
+        case "$sel" in
+            0)   return 1 ;;
+            u|U) [[ "$cur" == *"/"* ]] && cur="${cur%/*}" || cur="secret" ;;
+            .)   echo "$cur"; return 0 ;;
+            *)   if [[ "$sel" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= ${#entries[@]} )); then
+                     local pick="${entries[$((sel - 1))]%/}" child="$cur/${entries[$((sel - 1))]%/}"
+                     if [[ -n "$(_vault_ls "$n" "$token" "$child")" ]]; then cur="$child"; else echo "$child"; return 0; fi
+                 else echo "  invalid selection" >&2; fi ;;
+        esac
+    done
+}
+
+# Key names inside a secret (for pick-to-patch). jq when available, else a light parser.
+_vault_keys() {
+    local json; json=$(docker exec -e VAULT_TOKEN="$2" "$1" vault kv get -format=json "$3" 2>/dev/null)
+    [[ -z "$json" ]] && return 0
+    if command -v jq >/dev/null 2>&1; then printf '%s' "$json" | jq -r '(.data.data // .data) | keys[]' 2>/dev/null
+    else printf '%s' "$json" | tr ',{}' '\n' | sed -n 's/^[[:space:]]*"\([A-Za-z0-9_.-]*\)"[[:space:]]*:.*/\1/p'; fi
+}
+
+# List keys under a KV path (browse & pick the path).
 vault_kv_list() {
     local n; n=$(_vault_name) || return 1
     local token; token=$(_vault_token "$n") || return 1
-    local path; read -rp "KV path to list (e.g. secret/ or secret/app): " path; path=$(echo "$path" | xargs)
-    [[ -z "$path" ]] && { info "Cancelled."; return; }
+    local path; path=$(vault_pick_path "$n" "$token") || { info "Cancelled."; return; }
+    echo ""; info "Keys under $path:"
     docker exec -e VAULT_TOKEN="$token" "$n" vault kv list "$path"
 }
 
@@ -2900,8 +3287,7 @@ vault_kv_list() {
 vault_kv_get() {
     local n; n=$(_vault_name) || return 1
     local token; token=$(_vault_token "$n") || return 1
-    local path; read -rp "Secret path to read (e.g. secret/app/db): " path; path=$(echo "$path" | xargs)
-    [[ -z "$path" ]] && { info "Cancelled."; return; }
+    local path; path=$(vault_pick_path "$n" "$token") || { info "Cancelled."; return; }
     if confirm "Reveal secret VALUES in cleartext? (No = keys only)"; then
         docker exec -e VAULT_TOKEN="$token" "$n" vault kv get "$path"
     elif command -v jq >/dev/null 2>&1; then
@@ -2932,22 +3318,18 @@ vault_audit() {
 vault_kv_patch() {
     local n; n=$(_vault_name) || return 1
     local token; token=$(_vault_token "$n") || return 1
-    echo "Secret path:"
-    echo "  1. secret/common"
-    echo "  2. secret/client"
-    echo "  3. secret/admin"
-    echo "  4. custom"
-    local psel; read -rp "Select [1-4]: " psel
-    local path
-    case "$psel" in
-        1) path="secret/common" ;;
-        2) path="secret/client" ;;
-        3) path="secret/admin" ;;
-        4) read -rp "Enter path (e.g. secret/xyz): " path; path=$(echo "$path" | xargs) ;;
-        *) error "Invalid selection."; return 1 ;;
-    esac
-    [[ -z "$path" ]] && { error "Path required."; return 1; }
-    local key; read -rp "Key name: " key; key=$(echo "$key" | xargs)
+    local path; path=$(vault_pick_path "$n" "$token") || { info "Cancelled."; return; }
+    # Offer existing keys to pick (or add a new one) — no typing needed.
+    local keys=() k; while IFS= read -r k; do [[ -n "$k" ]] && keys+=("$k"); done < <(_vault_keys "$n" "$token" "$path")
+    local key=""
+    if [[ ${#keys[@]} -gt 0 ]]; then
+        echo "Keys in $path:"
+        local i=1; for k in "${keys[@]}"; do printf "  %2d) %s\n" "$i" "$k"; i=$((i + 1)); done
+        echo "   n) new key"
+        local ksel; read -rp "Select key to update [n = new]: " ksel
+        [[ "$ksel" =~ ^[0-9]+$ ]] && (( ksel >= 1 && ksel <= ${#keys[@]} )) && key="${keys[$((ksel - 1))]}"
+    fi
+    [[ -z "$key" ]] && { read -rp "New key name: " key; key=$(echo "$key" | xargs); }
     [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { error "Key must be a valid name ([A-Za-z_][A-Za-z0-9_]*)."; return 1; }
     local val; read -rsp "New value (hidden): " val; echo ""
     [[ -z "$val" ]] && { confirm "Set '$key' to an EMPTY value?" || { info "Aborted."; return; }; }
@@ -3009,6 +3391,7 @@ vault_apply_apps() {
 
 tb_general() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "SERVICE TOOLS — GENERAL ($ENVIRONMENT)"
         ui_item 1 "Shell into a container"   "interactive shell"
@@ -3029,6 +3412,7 @@ tb_general() {
 
 tb_postgres() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "SERVICE TOOLS — POSTGRES ($ENVIRONMENT)"
         ui_item 1 "Reload config"       "postgresql.conf + pg_hba (no restart)"
@@ -3040,6 +3424,8 @@ tb_postgres() {
         ui_item 7 "Long-running queries" "active queries by duration"
         ui_item 8 "Kill a query"        "terminate a backend pid"
         ui_item 9 "Blocking locks"      "who blocks whom"
+        ui_item 10 "Kill connections"   "bulk-terminate idle/all (too many conns)"
+        ui_item 11 "Connection pressure" "used vs max_connections (%)"
         ui_back
         ui_ask
         case $OPT in
@@ -3052,6 +3438,8 @@ tb_postgres() {
             7) pg_long_queries ;;
             8) pg_kill_query ;;
             9) pg_locks ;;
+            10) pg_kill_conns ;;
+            11) pg_conn_pressure ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -3061,6 +3449,7 @@ tb_postgres() {
 
 tb_minio() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "SERVICE TOOLS — MINIO ($ENVIRONMENT)"
         ui_item 1 "List buckets"
@@ -3093,6 +3482,7 @@ tb_minio() {
 
 tb_nginx() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "SERVICE TOOLS — NGINX ($ENVIRONMENT)"
         ui_blurb "Reload/validate config, and parse the access/error logs (\${DOMAIN_NAME}.access|error.log)."
@@ -3105,6 +3495,9 @@ tb_nginx() {
         ui_item 5 "Top paths/clients" "busiest paths + client IPs"
         ui_group "ERROR LOG"
         ui_item 6 "Recent errors"     "last N lines + severity counts"
+        ui_group "MAINTENANCE"
+        ui_item 7 "Rotate & archive logs" "gzip -> .deploy-data/logs, keep N, reopen"
+        ui_item 8 "Host logrotate config" "generate pre-filled with your real path"
         ui_back
         ui_ask
         case $OPT in
@@ -3114,6 +3507,8 @@ tb_nginx() {
             4) nginx_log_slowest ;;
             5) nginx_log_top ;;
             6) nginx_log_errors ;;
+            7) nginx_log_rotate ;;
+            8) nginx_logrotate_gen ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -3123,16 +3518,17 @@ tb_nginx() {
 
 tb_vault() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "SERVICE TOOLS — VAULT ($ENVIRONMENT)"
         ui_item 1 "Status"              "sealed? · HA · storage · version"
         ui_item 2 "Unseal"             "enter key share(s) — needed after restart"
         ui_item 3 "Seal"              "emergency lockdown"
         ui_item 4 "List secrets engines" "vault secrets list"
-        ui_item 5 "List KV path"       "keys under a path"
-        ui_item 6 "Read a secret"      "masked; reveal on confirm"
+        ui_item 5 "List KV path"       "browse & pick a path, list its keys"
+        ui_item 6 "Read a secret"      "browse & pick; masked, reveal on confirm"
         ui_item 7 "Audit"             "policies · auth methods · current token"
-        ui_item 8 "Update a secret key" "patch one key (others untouched)"
+        ui_item 8 "Update a secret key" "pick path & key from a list, patch one key"
         ui_item 9 "Re-seed from .env"  "re-run vault-init: overwrite all"
         ui_item 10 "Recreate backend(s)" "force-recreate so apps re-read"
         ui_back
@@ -3161,6 +3557,7 @@ tb_vault() {
 menu_toolbox() {
     require_project
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "SERVICE TOOLS & SHELL ($ENVIRONMENT)"
         ui_blurb "Grouped by service; only groups present in this compose are shown."
@@ -3198,6 +3595,7 @@ menu_toolbox() {
 
 menu_service() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "DEPLOY & MANAGE SERVICES ($ENVIRONMENT)"
         ui_blurb "Pulls from: $([[ "$NETWORK_MODE" == "private" ]] && echo "registry ${REGISTRY_URL}" || echo "Docker Hub"). Applying a new .env needs a RECREATE." \
@@ -3222,6 +3620,7 @@ menu_service() {
 
 menu_status() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "MONITOR — STATUS & LOGS ($ENVIRONMENT)"
         ui_blurb "Observe only — no changes. (shell / run-a-command live in Service tools & shell.)"
@@ -3237,6 +3636,8 @@ menu_status() {
         ui_item 8 "Open a saved log file"
         ui_group "INSPECT"
         ui_item 9 "Inspect container" "raw docker inspect"
+        ui_group "VERIFY"
+        ui_item 10 "Container health scan"  "restarts · unhealthy · OOM-kills"
         ui_back
         ui_ask
         case $OPT in
@@ -3249,6 +3650,7 @@ menu_status() {
             7) logs_dump ;;
             8) view_dump ;;
             9) container_inspect ;;
+            10) container_health_scan ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -3714,6 +4116,7 @@ remove_image() {
 
 menu_images() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "LOCAL IMAGES & BUNDLES"
         ui_blurb "Bundles are the offline-transfer start; on the far side use Ship > Registry > Load bundle."
@@ -3774,6 +4177,7 @@ flyway_clean() {
 
 menu_flyway() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "DATABASE MIGRATIONS — FLYWAY ($ENVIRONMENT)"
         ui_blurb "Drives the 'flyway' service; on the open network the image rebuilds so new .sql applies."
@@ -3978,6 +4382,7 @@ compose_down_remove_volumes() {
 
 menu_volumes() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "VOLUMES ($ENVIRONMENT)"
         ui_blurb "Volumes hold persistent data. Lists ALL volumes host-wide — check the name before removing."
@@ -4107,6 +4512,7 @@ force_remove_container() {
 
 menu_system() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "SYSTEM & DOCKER HOST"
         ui_blurb "DAEMON + FORCE-KILL are HOST-WIDE — they affect ALL containers on this host, every project."
@@ -4116,6 +4522,7 @@ menu_system() {
         ui_item 2 "Docker disk usage"
         ui_item 3 "Prune unused Docker data" "host-wide"
         ui_item 4 "Clean old logs/backups/bundles" "by age"
+        ui_item 15 "Container log sizes"    "host json logs · truncate (fills disk)"
         ui_group "DAEMON  (host-wide)"
         ui_item 5 "Docker daemon status"
         ui_item 6 "Start Docker daemon"
@@ -4145,6 +4552,7 @@ menu_system() {
             12) force_kill_container ;;
             13) force_kill_all_containers ;;
             14) force_remove_container ;;
+            15) docker_log_sizes ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -4192,6 +4600,41 @@ live_dashboard() {
 }
 
 disk_usage()  { docker system df; }
+
+# Container log sizes on the host (the *-json.log files under /var/lib/docker).
+# These are NOT touched by 'docker prune' or the age-based cleanup and are a
+# classic cause of a full host disk. Lists biggest-first and offers to truncate
+# one now; also prints the permanent fix (compose logging limits).
+docker_log_sizes() {
+    op_start "DOCKER CONTAINER LOG SIZES"
+    note "host json logs — not covered by 'prune' or 'clean old logs/backups'"
+    local id name path size rows=()
+    while IFS= read -r id; do
+        [[ -z "$id" ]] && continue
+        path=$(docker inspect -f '{{.LogPath}}' "$id" 2>/dev/null)
+        name=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##')
+        [[ -n "$path" && -f "$path" ]] || continue
+        size=$(du -m "$path" 2>/dev/null | cut -f1)
+        rows+=("${size:-0}|$name")
+    done < <(docker ps -aq 2>/dev/null)
+    if [[ ${#rows[@]} -eq 0 ]]; then note "(no readable container log files — may need root to see /var/lib/docker)"; else
+        printf '%s\n' "${rows[@]}" | sort -t'|' -k1 -rn | awk -F'|' '{printf "  %6s MB  %s\n",$1,$2}' | page
+    fi
+    echo ""
+    if confirm "Truncate a container's log now (frees space, container keeps running)?"; then
+        local c; read -rp "Container name: " c; c=$(echo "$c" | xargs)
+        [[ -z "$c" ]] && { info "Cancelled."; return; }
+        local p; p=$(docker inspect -f '{{.LogPath}}' "$c" 2>/dev/null)
+        [[ -n "$p" && -f "$p" ]] || { error "No log file for '$c'."; return 1; }
+        if truncate -s 0 "$p" 2>/dev/null || : > "$p" 2>/dev/null; then
+            success "Truncated $c log."; audit "LOG-TRUNCATE" "container=$c"
+        else
+            error "Permission denied — run: sudo truncate -s 0 $p"
+        fi
+    fi
+    note "permanent fix — add per service in compose:  logging: { driver: json-file, options: { max-size: \"10m\", max-file: \"3\" } }"
+    op_done "DOCKER CONTAINER LOG SIZES" 0
+}
 
 resource_report() {
     require_project
@@ -4329,6 +4772,7 @@ full_restore() {
 
 menu_backup() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "BACKUPS & RESTORE ($ENVIRONMENT)"
         ui_blurb "Auto-detects Postgres/MinIO/Vault. Full = images+DB+env+compose (has secrets)." \
@@ -4803,11 +5247,49 @@ _release_one_tier() {
     return 1
 }
 
+# Pick a previously-released semver for this env (newest first; default newest).
+# Falls back to a manual prompt if none recorded. Prints the tag on stdout.
+pick_released_version() {
+    local hist tags; hist=$(version_history_file)
+    [[ -f "$hist" ]] && tags=$(awk -F'\t' -v e="$ENVIRONMENT" '$2==e && $3 ~ /^v?[0-9]+\.[0-9]+\.[0-9]+$/{print $3}' "$hist" | awk '!seen[$0]++' | tail -20)
+    if [[ -z "$tags" ]]; then
+        local v; read -rp "Version tag to redeploy: " v </dev/tty; v=$(echo "$v" | xargs)
+        [[ -z "$v" ]] && { error "A version is required." >&2; return 1; }
+        echo "$v"; return 0
+    fi
+    local arr=() t; while IFS= read -r t; do arr+=("$t"); done <<< "$tags"
+    echo "Released versions (newest first):" >&2
+    local i n=${#arr[@]}
+    for ((i=n-1; i>=0; i--)); do printf "  %d) %s\n" $((n-i)) "${arr[$i]}" >&2; done
+    local sel; read -rp "Pick version to redeploy [1 = newest]: " sel </dev/tty; sel="${sel:-1}"
+    [[ "$sel" =~ ^[0-9]+$ ]] && (( sel>=1 && sel<=n )) || { error "Invalid selection." >&2; return 1; }
+    echo "${arr[$((n-sel))]}"
+}
+
+# Rollback / redeploy: re-run an EXISTING released version on server(s) — no
+# build, no promote, no retag. The vX.Y.Z images already exist; just roll them out.
+orch_rollback() {
+    require_project
+    [[ -z "${REGISTRY_URL:-}" ]] && warn "REGISTRY_URL not set — registry-transport servers can't resolve \${REGISTRY_URL}/... images."
+    local servers; servers=$(pick_servers) || return 1
+    local ver; ver=$(pick_released_version) || return 1
+    op_start "REDEPLOY $ver"
+    kv "tag" "$ver"; note "redeploying an existing version — no build/promote/retag"
+    note "servers (in the order shown):"
+    local csv
+    while IFS= read -r csv; do [[ -z "$csv" ]] && continue; parse_server "$csv"; kv "  $S_NAME" "$S_TRANSPORT"; done <<< "$servers"
+    confirm "Redeploy $ver to the above server(s)?" || { info "Aborted."; return; }
+    open_run_log "rollback"
+    while IFS= read -r csv; do [[ -z "$csv" ]] && continue; _release_one_tier "$csv" "$ver" yes; done <<< "$servers"
+    op_done "REDEPLOY $ver" 0
+    note "full log: $RUN_LOG"; RUN_LOG=""
+}
+
 orch_release() {
     require_project
     [[ -z "${REGISTRY_URL:-}" ]] && warn "REGISTRY_URL not set — registry-transport servers can't resolve \${REGISTRY_URL}/... images."
     local servers; servers=$(pick_servers) || return 1
-    get_version_for_deploy || return 1
+    promote_to_release || return 1
     local ver="$VERSION" csv
     # ONE confirmation up front — you picked the servers + tag, so don't re-ask per server.
     op_start "RELEASE"
@@ -4850,8 +5332,8 @@ orch_release_all() {
 
     echo "Release order (db → client → admin):"
     local n=1; for l in "${ordered[@]}"; do parse_server "$l"; printf "  %d. %-16s %s\n" "$n" "$S_NAME" "$S_TRANSPORT"; n=$((n + 1)); done
-    confirm "Release to ALL ${#ordered[@]} server(s) in this order (tag chosen next)?" || { info "Aborted."; return; }
-    get_version_for_deploy || return 1
+    confirm "Release to ALL ${#ordered[@]} server(s) in this order (promote next)?" || { info "Aborted."; return; }
+    promote_to_release || return 1
     local ver="$VERSION" csv rc first=1
     open_run_log "release-all"
     for csv in "${ordered[@]}"; do
@@ -5065,6 +5547,7 @@ sftp_test_server() {
 
 menu_servers() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "MANAGE SERVERS"
         ui_blurb "Saved SSH targets ($SERVERS_FILE). Only the .pem key PATH is stored; passwords never saved."
@@ -5088,6 +5571,7 @@ menu_servers() {
 
 menu_transfer() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "REMOTE TRANSFER (SFTP/SCP)"
         ui_blurb "Move files to a server over SSH — ALWAYS inside the server's project root / .deploy-data." \
@@ -5249,6 +5733,7 @@ orch_sync_files() {
 # --- Release Orchestration (UAT control node -> prod servers) ---
 menu_orchestrate() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "ROLL OUT TO SERVERS — from this control node"
         ui_blurb "Sync env + release (ship/pull -> migrate -> deploy) to servers over SSH." \
@@ -5259,15 +5744,16 @@ menu_orchestrate() {
         ui_group "ENV & COMPOSE"
         ui_item 3 "Sync env to server(s)" "preview .env vs server, then apply (backup)"
         ui_item 4 "Compare compose with server" "env keys + volumes here but not on the server"
-        ui_group "RELEASE"
+        ui_group "RELEASE  (promote a tested build -> semver, build once)"
         ui_item 5 "Preview what will ship" "images needed + local presence (bundle)"
-        ui_item 6 "Release to server(s)"  "pick one/some"
-        ui_item 7 "Release to ALL"        "ordered: db -> client -> admin"
+        ui_item 6 "Release to server(s)"  "promote uat-N -> vX.Y.Z, then roll out"
+        ui_item 7 "Release to ALL"        "promote once -> ordered db -> client -> admin"
+        ui_item 8 "Redeploy a version"    "rollback: re-run an existing vX.Y.Z (no rebuild)"
         ui_group "FILES"
-        ui_item 8 "Copy config/cert folders" "push bind-mount ./folders you might miss"
+        ui_item 9 "Copy config/cert folders" "push bind-mount ./folders you might miss"
         ui_group "OBSERVE  (read-only)"
-        ui_item 9 "Remote status"         "docker compose ps on a server"
-        ui_item 10 "Remote logs (tail)"   "last N lines from a server"
+        ui_item 10 "Remote status"        "docker compose ps on a server"
+        ui_item 11 "Remote logs (tail)"   "last N lines from a server"
         ui_back
         ui_ask
         case $OPT in
@@ -5278,9 +5764,10 @@ menu_orchestrate() {
             5) orch_image_plan ;;
             6) orch_release ;;
             7) orch_release_all ;;
-            8) orch_sync_files ;;
-            9) orch_remote_status ;;
-            10) orch_remote_logs ;;
+            8) orch_rollback ;;
+            9) orch_sync_files ;;
+            10) orch_remote_status ;;
+            11) orch_remote_logs ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -5324,6 +5811,7 @@ main_status_line() {
 # --- Domain routers (thin: group overlapping menus; call existing menus unchanged) ---
 menu_ship() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "IMAGES: REGISTRY & BUNDLES"
         ui_blurb "Images only: the internal registry and local image bundles. (File transfer to servers is its own top-level menu.)"
@@ -5342,6 +5830,7 @@ menu_ship() {
 
 menu_rollout() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "RELEASE & ROLL-OUT"
         ui_blurb "Version this host (promote/rollback), and roll releases out to servers over SSH."
@@ -5360,6 +5849,7 @@ menu_rollout() {
 
 menu_data() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "BACKUPS & VOLUMES"
         ui_blurb "Back up / restore data (DB · MinIO · Vault · full), and manage Docker volumes."
@@ -5378,6 +5868,7 @@ menu_data() {
 
 menu_config() {
     while true; do
+        [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "SETUP & CONFIGURATION"
         ui_blurb "One-time setup: prerequisites, network mode, registry creds — and the .env file."
@@ -5404,6 +5895,7 @@ menu_config() {
 # Placement rule of thumb: acts on THIS project's containers -> Service Ops;
 # produces/ships images -> Build & Ship; persistent data -> Data; tool/host -> System.
 while true; do
+    JUMP_HOME=""          # arriving here (incl. a jump-home unwind) = we're at the top
     banner
     main_status_line
     ui_title "MAIN MENU"
