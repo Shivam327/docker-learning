@@ -107,8 +107,7 @@ ui_item()  {   # <n> "<label>" ["<hint>"]
     local hint=""; [[ "$UI_HINTS" == "on" ]] && hint="${3:-}"
     printf "  ${C_GREEN}%2s)${C_RESET} %-${UI_LABEL_W}s ${C_DIM}%s${C_RESET}\n" "$1" "$2" "$hint"
 }
-ui_back()  { printf "  ${C_GREEN}%2s)${C_RESET} ${C_DIM}%s${C_RESET}\n" "0" "Back"
-             printf "  ${C_GREEN}%2s)${C_RESET} ${C_DIM}%s${C_RESET}\n" "m" "Main menu"; }
+ui_back()  { echo ""; printf "  ${C_CYAN}%s${C_RESET} ${C_DIM}%s${C_RESET}     ${C_CYAN}%s${C_RESET} ${C_DIM}%s${C_RESET}\n" "0)" "Back" "m)" "Main menu"; }
 # Read a menu choice. Typing 'm' jumps straight to the main menu: set JUMP_HOME
 # (each submenu loop checks it at the top and returns, unwinding to main) and
 # behave like '0' so the current menu's `0) return` fires cleanly.
@@ -2821,8 +2820,23 @@ pg_conn_summary() {
 
 # Bulk-terminate client connections — fixes 'too many connections'. Pick a class
 # (idle / idle-in-transaction / all-but-me) and optionally one database.
+pg_restart_db() {
+    require_project
+    local svc; svc=$(find_postgres_service)
+    [[ -z "$svc" ]] && { error "No Postgres service found."; return 1; }
+    warn "Restarting '$svc' drops ALL connections (clears 'too many connections'). Brief downtime; apps reconnect."
+    confirm "Restart $svc now?" || { info "Aborted."; return; }
+    dc restart "$svc" && { success "Restarted $svc."; audit "PG-RESTART" "svc=$svc reason=clear-conns"; } || error "Restart failed."
+}
+
 pg_kill_conns() {
     require_project
+    if ! pg_sql "SELECT 1;" >/dev/null 2>&1; then
+        error "Can't connect to Postgres — likely at max connections."
+        note "Admin usually still gets in (superuser_reserved_connections); if not, restart clears them."
+        confirm "Restart the DB container to drop ALL connections now?" && pg_restart_db
+        return
+    fi
     echo "Current client connections:"; pg_conn_summary; echo ""
     echo "Terminate which connections?"
     echo "  1) Idle only              (safe: not running anything)"
@@ -3426,6 +3440,7 @@ tb_postgres() {
         ui_item 9 "Blocking locks"      "who blocks whom"
         ui_item 10 "Kill connections"   "bulk-terminate idle/all (too many conns)"
         ui_item 11 "Connection pressure" "used vs max_connections (%)"
+        ui_item 12 "Restart DB"          "drop ALL connections (locked out fallback)"
         ui_back
         ui_ask
         case $OPT in
@@ -3440,6 +3455,7 @@ tb_postgres() {
             9) pg_locks ;;
             10) pg_kill_conns ;;
             11) pg_conn_pressure ;;
+            12) pg_restart_db ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -4182,7 +4198,7 @@ menu_flyway() {
         ui_title "DATABASE MIGRATIONS — FLYWAY ($ENVIRONMENT)"
         ui_blurb "Drives the 'flyway' service; on the open network the image rebuilds so new .sql applies."
         ui_item 1 "Migrate"  "apply all pending migrations"
-        ui_item 2 "Status"   "applied vs pending"
+        ui_item 2 "Status / history" "all migrations: applied + pending + when"
         ui_item 3 "Validate" "applied migrations match the .sql files"
         ui_item 4 "Repair"   "fix schema history after a failed migrate"
         ui_item 5 "Baseline" "mark an existing DB as baselined"
@@ -4522,19 +4538,19 @@ menu_system() {
         ui_item 2 "Docker disk usage"
         ui_item 3 "Prune unused Docker data" "host-wide"
         ui_item 4 "Clean old logs/backups/bundles" "by age"
-        ui_item 15 "Container log sizes"    "host json logs · truncate (fills disk)"
+        ui_item 5 "Container log sizes"    "host json logs · truncate (fills disk)"
         ui_group "DAEMON  (host-wide)"
-        ui_item 5 "Docker daemon status"
-        ui_item 6 "Start Docker daemon"
-        ui_item 7 "Stop Docker daemon"      "host-wide"
-        ui_item 8 "Restart Docker daemon"   "host-wide"
-        ui_item 9 "Enable Docker on boot"
-        ui_item 10 "Show Docker daemon logs"
-        ui_item 11 "Show daemon config"     "/etc/docker/daemon.json"
+        ui_item 6 "Docker daemon status"
+        ui_item 7 "Start Docker daemon"
+        ui_item 8 "Stop Docker daemon"      "host-wide"
+        ui_item 9 "Restart Docker daemon"   "host-wide"
+        ui_item 10 "Enable Docker on boot"
+        ui_item 11 "Show Docker daemon logs"
+        ui_item 12 "Show daemon config"     "/etc/docker/daemon.json"
         ui_group "FORCE-KILL  (host-wide)"
-        ui_item 12 "Force kill a container" "host-wide"
-        ui_item 13 "Force kill ALL containers" "host-wide — irreversible"
-        ui_item 14 "Force remove a container" "host-wide"
+        ui_item 13 "Force kill a container" "host-wide"
+        ui_item 14 "Force kill ALL containers" "host-wide — irreversible"
+        ui_item 15 "Force remove a container" "host-wide"
         ui_back
         ui_ask
         case $OPT in
@@ -4542,17 +4558,17 @@ menu_system() {
             2) disk_usage ;;
             3) cleanup ;;
             4) clean_old_deploy_data ;;
-            5) docker_daemon_status ;;
-            6) docker_daemon_start ;;
-            7) docker_daemon_stop ;;
-            8) docker_daemon_restart ;;
-            9) docker_daemon_enable ;;
-            10) docker_daemon_logs ;;
-            11) show_daemon_config ;;
-            12) force_kill_container ;;
-            13) force_kill_all_containers ;;
-            14) force_remove_container ;;
-            15) docker_log_sizes ;;
+            5) docker_log_sizes ;;
+            6) docker_daemon_status ;;
+            7) docker_daemon_start ;;
+            8) docker_daemon_stop ;;
+            9) docker_daemon_restart ;;
+            10) docker_daemon_enable ;;
+            11) docker_daemon_logs ;;
+            12) show_daemon_config ;;
+            13) force_kill_container ;;
+            14) force_kill_all_containers ;;
+            15) force_remove_container ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -5574,28 +5590,21 @@ menu_transfer() {
         [[ -n "${JUMP_HOME:-}" ]] && return
         banner
         ui_title "REMOTE TRANSFER (SFTP/SCP)"
-        ui_blurb "Move files to a server over SSH — ALWAYS inside the server's project root / .deploy-data." \
-                 "Same server list as Roll-out. Relative paths anchor under the root (never a sibling)."
+        ui_blurb "Ad-hoc send/pull of files over SSH — always inside the server's project root / .deploy-data." \
+                 "Manage servers, folder-sync & connectivity live in Roll-out > Orchestrate."
         ui_group "SEND  (this host -> server)"
         ui_item 1 "Send a bundle / backup"   "auto -> .deploy-data/images or /backups"
-        ui_item 2 "Sync config/cert folders" "certs/config/vendor -> <root> (structured)"
-        ui_item 3 "Send a file/folder"       "-> under project root (you pick the subpath)"
+        ui_item 2 "Send a file/folder"       "-> under project root (you pick the subpath)"
         ui_group "RECEIVE  (server -> this host)"
-        ui_item 4 "Pull a file"              "from one server to a local folder"
-        ui_group "SERVERS"
-        ui_item 5 "Manage servers"           "add / list / edit / remove"
-        ui_item 6 "Test connection"          "ssh reachability + auth"
+        ui_item 3 "Pull a file"              "from one server to a local folder"
         ui_back
         ui_ask
         case $OPT in
             1) transfer_send_artifact ;;
-            2) orch_sync_files ;;   # structured folder-sync (same as Roll-out)
-            3) local p; read -rp "Local file/folder to send: " p; p=$(echo "$p" | xargs)
+            2) local p; read -rp "Local file/folder to send: " p; p=$(echo "$p" | xargs)
                command -v cygpath >/dev/null 2>&1 && p=$(cygpath -u "$p" 2>/dev/null || echo "$p")
                [[ -n "$p" ]] && transfer_send_rel "$p" || info "Cancelled." ;;
-            4) transfer_pull ;;
-            5) menu_servers ;;
-            6) sftp_test_server ;;
+            3) transfer_pull ;;
             0) return ;;
             *) error "Invalid option" ;;
         esac
@@ -5885,6 +5894,52 @@ menu_config() {
     done
 }
 
+help_screen() {
+    {
+    echo -e "${C_BOLD}${C_BLUE}HOW THIS TOOL WORKS${C_RESET}"
+    echo ""
+    echo -e "${C_BOLD}The big picture${C_RESET}"
+    echo "  You build app images on this machine, then ship them to your servers —"
+    echo "  all from menus, no commands to remember."
+    echo "  Network mode:"
+    echo "    open     this machine can build images + reach the registry (build box / UAT)"
+    echo "    private  a locked-down server that only runs pre-built images (prod)"
+    echo "  If a server can't reach the registry (firewall / no internet), use a BUNDLE:"
+    echo "  build here -> send the file -> load it there. No registry needed."
+    echo ""
+    echo -e "${C_BOLD}Happy path — ship new code${C_RESET}"
+    echo "  b  Build & push        build images, tag uat-N, push to the registry"
+    echo "  r  Release to servers  promote the tested uat-N to a version (v1.0.0) + roll out"
+    echo "     (use 8 Remote transfer instead if the server has no registry access)"
+    echo ""
+    echo -e "${C_BOLD}Main menu — what each does${C_RESET}"
+    echo "   1 Deploy & manage services   start / update / restart / stop containers here"
+    echo "   2 Monitor: status & logs     what's running, health, logs"
+    echo "   3 Service tools & shell      open a shell; Postgres / MinIO / Vault / nginx helpers"
+    echo "   4 Database migrations        apply / view Flyway database changes"
+    echo "   5 Build & push images        build your images and push to the registry"
+    echo "   6 Images: registry & bundles browse the registry; save/load offline bundles"
+    echo "   7 Release & roll-out         version a release and send it to your servers"
+    echo "   8 Remote transfer (SFTP)     copy files/bundles to a server over SSH"
+    echo "   9 Backups & volumes          back up/restore DB & files; manage data volumes"
+    echo "  10 Setup & configuration      first-time setup, network mode, registry login, .env"
+    echo "  11 System & Docker host       disk cleanup, host logs, the Docker daemon itself"
+    echo ""
+    echo -e "${C_BOLD}Shortcuts (type from the main menu)${C_RESET}"
+    echo "  b build & push   u update   p pull   r release   s status"
+    echo "  h this help      m main menu   0 back / exit"
+    echo ""
+    echo -e "${C_BOLD}Words you'll see${C_RESET}"
+    echo "  image      a packaged app, ready to run"
+    echo "  registry   where images are stored/shared (Docker Hub or an internal one)"
+    echo "  bundle     an image saved as a file, to move it without a registry"
+    echo "  compose    the file listing all services (docker-compose.yml)"
+    echo "  volume     where a container keeps data that must survive a restart"
+    echo "  migration  a versioned change to the database (Flyway)"
+    echo "  promote    tag a tested build as a real version (uat-7 -> v1.0.0)"
+    } | page
+}
+
 # --- Main menu ---
 # Menu taxonomy — 10 domains; routers group the overlapping areas (each router
 # calls the existing menu_* unchanged). Update label row + case dispatch together:
@@ -5921,9 +5976,10 @@ while true; do
     ui_item 10 "Setup & configuration"    "readiness · network mode · registry · .env"
     ui_item 11 "System & Docker host"     "action log · cleanup · daemon · force-kill"
     echo ""
-    ui_item 0  "Exit"
+    printf "  ${C_CYAN}%s${C_RESET} ${C_DIM}%s${C_RESET}     ${C_CYAN}%s${C_RESET} ${C_DIM}%s${C_RESET}\n" "h)" "Help — how this works" "0)" "Exit"
     ui_ask
     case "${OPT,,}" in
+        h) help_screen;       continue ;;
         b) build_and_push;    pause; continue ;;
         u) update_stack;      pause; continue ;;
         p) pull_images;       pause; continue ;;
