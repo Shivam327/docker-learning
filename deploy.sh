@@ -2382,6 +2382,7 @@ env_vault_check() {
     printf "  %-30s %-8s %s\n" "KEY" "SECTION" "STATE"
     echo "  --------------------------------------------------------"
     local section="common" line low key val vv rc
+    local dsec=() dkey=() denv=() dval=() msec=() mkey=() menv=()
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
         low=$(printf '%s' "$line" | tr 'A-Z' 'a-z')
@@ -2398,13 +2399,26 @@ env_vault_check() {
         case "$val" in \"*\") val="${val#\"}"; val="${val%\"}" ;; \'*\') val="${val#\'}"; val="${val%\'}" ;; esac
         vv=$(docker exec -e VAULT_TOKEN="$token" "$n" vault kv get -field="$key" "secret/$section" 2>/dev/null); rc=$?
         local state
-        if [[ $rc -ne 0 ]]; then state="${C_RED}MISSING${C_RESET}"
+        if [[ $rc -ne 0 ]]; then state="${C_RED}MISSING${C_RESET}"; msec+=("$section"); mkey+=("$key"); menv+=("$val")
         elif [[ "$vv" == "$val" ]]; then state="${C_GREEN}SYNC${C_RESET}"
-        else state="${C_YELLOW}DRIFT${C_RESET}"; fi
+        else state="${C_YELLOW}DRIFT${C_RESET}"; dsec+=("$section"); dkey+=("$key"); denv+=("$val"); dval+=("$vv"); fi
         printf "  %-30s %-8s %b\n" "$key" "$section" "$state"
     done < "$ENV_FILE"
     echo ""
-    info "DRIFT/MISSING = .env changed but Vault not re-seeded — use 'Re-seed Vault from .env'."
+    info "DRIFT = .env changed but Vault not re-seeded · MISSING = key not in Vault. Fix with 'Re-seed Vault from .env'."
+    if [[ ${#dkey[@]} -gt 0 || ${#mkey[@]} -gt 0 ]] && confirm "Show the differing values (cleartext) to see what's off?"; then
+        local i
+        for i in "${!dkey[@]}"; do
+            echo -e "  ${C_YELLOW}DRIFT${C_RESET} ${dkey[$i]} (${dsec[$i]})"
+            echo "    .env : ${denv[$i]}"
+            echo "    vault: ${dval[$i]}"
+        done
+        for i in "${!mkey[@]}"; do
+            echo -e "  ${C_RED}MISSING${C_RESET} ${mkey[$i]} (${msec[$i]})"
+            echo "    .env : ${menv[$i]}"
+            echo "    vault: (absent)"
+        done
+    fi
 }
 
 menu_env() {
@@ -2421,7 +2435,7 @@ menu_env() {
         ui_item 4 "Compare .env vs running containers" "drift"
         ui_item 5 "Pre-deploy check"          ".env valid?"
         ui_group "VAULT"
-        ui_item 6 "Vault sync check"          ".env vs Vault"
+        ui_item 6 "Compare .env vs Vault"     "sync / drift / missing (+ values)"
         ui_item 7 "Re-seed Vault from .env"
         ui_group "EDIT / CLEAN"
         ui_item 8 "Edit .env (open editor)"
